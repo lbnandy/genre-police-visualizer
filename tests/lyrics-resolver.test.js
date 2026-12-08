@@ -7,6 +7,9 @@ const {
   parseSyncedLyrics,
   mergeLyricTranslations,
   fetchLyrics,
+  fetchAmllCandidate,
+  fetchNeteaseCandidate,
+  fetchTencentCandidate,
   resetAmllDevTokenCache
 } = require('../src/lyrics-resolver');
 
@@ -655,6 +658,260 @@ test('strips leading Title - Artist (Alias) header lines from QQ Music LRC resul
     assert.equal(lyrics.provider, 'tencent');
     assert.equal(lyrics.lines[0].text, '故事的小黄花');
     assert.equal(lyrics.lines[0].atMs, 29260);
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
+
+test('fetchAmllCandidate aborts streamed browse response immediately after seeing /assets/index*.js', async () => {
+  const previousFetch = global.fetch;
+  resetAmllDevTokenCache();
+  const fakeJwt = makeFakeAppleJwt(Math.floor(Date.now() / 1000) + 3600);
+  const encoder = new TextEncoder();
+  let browsePulls = 0;
+  let browseCancelled = false;
+  let browseSignal = null;
+
+  global.fetch = async (url, options = {}) => {
+    const address = String(url);
+    assert.equal(options.headers?.Cookie, undefined);
+    if (address.includes('music.apple.com/cn/browse')) {
+      browseSignal = options.signal;
+      const stream = new ReadableStream({
+        pull(controller) {
+          browsePulls += 1;
+          if (browsePulls === 1) {
+            controller.enqueue(encoder.encode('<html><head><script type="module" src="/assets/index-stream99.js"></script></head><body>'));
+            return;
+          }
+          // Remaining ~2MB body that should never be read once index bundle path is found
+          controller.enqueue(new Uint8Array(64 * 1024));
+        },
+        cancel() {
+          browseCancelled = true;
+        }
+      }, { highWaterMark: 0 });
+      return {
+        ok: true,
+        status: 200,
+        body: stream,
+        async text() {
+          throw new Error('Should stream browse body instead of reading full text()');
+        }
+      };
+    }
+    if (address.includes('music.apple.com/assets/index-stream99.js')) {
+      return textResponse(`window.devToken="${fakeJwt}";`);
+    }
+    if (address.includes('amp-api.music.apple.com/v1/catalog/cn/search')) {
+      assert.equal(options.headers?.Authorization, `Bearer ${fakeJwt}`);
+      return jsonResponse({
+        results: {
+          songs: {
+            data: [{
+              id: '1440935467',
+              attributes: {
+                name: 'Idol',
+                artistName: 'YOASOBI',
+                albumName: 'THE BOOK 3',
+                durationInMillis: 213000
+              }
+            }]
+          }
+        }
+      });
+    }
+    if (address.includes('amll-ttml-db@main/am-lyrics/1440935467.ttml')) {
+      return textResponse(`
+        <tt xmlns="http://www.w3.org/ns/ttml" xml:lang="ja">
+          <body><div>
+            <p begin="00:01.000" end="00:04.000">
+              <span begin="00:01.000" end="00:02.500">無敵の</span><span begin="00:02.500" end="00:04.000">笑顔</span>
+            </p>
+          </div></body>
+        </tt>
+      `);
+    }
+    throw new Error(`Unexpected URL: ${address}`);
+  };
+
+  try {
+    const candidates = await fetchAmllCandidate({
+      title: 'Idol',
+      catalogTitle: 'Idol',
+      artist: 'YOASOBI',
+      album: 'THE BOOK 3',
+      durationSeconds: 213,
+      storefront: 'cn',
+      searchTerm: 'Idol YOASOBI'
+    });
+    assert.equal(browsePulls, 1);
+    assert.equal(browseCancelled, true);
+    assert.equal(browseSignal?.aborted, true);
+    assert.equal(candidates.length, 1);
+    assert.equal(candidates[0].provider, 'amll');
+    assert.equal(candidates[0].isSyllableSynced, true);
+    assert.equal(candidates[0].trackId, '1440935467');
+  } finally {
+    resetAmllDevTokenCache();
+    global.fetch = previousFetch;
+  }
+});
+
+test('fetchNeteaseCandidate upgrades line-only NetEase song via ncm-lyrics TTML and preserves Chinese translations', async () => {
+  const previousFetch = global.fetch;
+  global.fetch = async (url, options = {}) => {
+    const address = String(url);
+    assert.equal(options.headers?.Cookie, undefined);
+    if (address.includes('music.163.com/api/search/get')) {
+      return jsonResponse({
+        result: {
+          songs: [{
+            id: 2034742057,
+            name: 'アイドル',
+            artists: [{ name: 'YOASOBI' }],
+            album: { name: 'THE BOOK 3' },
+            duration: 213000
+          }]
+        }
+      });
+    }
+    if (address.includes('music.163.com/api/song/lyric')) {
+      return jsonResponse({
+        lrc: { lyric: '[00:01.00]無敵の笑顔で荒らすメディア\n[00:05.00]知りたいその秘密ミステリアス' },
+        tlyric: { lyric: '[00:01.05]用无敌的笑容席卷媒体\n[00:05.10]想知道那神秘的秘密' }
+      });
+    }
+    if (address.includes('amll-ttml-db@main/ncm-lyrics/2034742057.ttml')) {
+      return textResponse(`
+        <tt xmlns="http://www.w3.org/ns/ttml" xml:lang="ja">
+          <body><div>
+            <p begin="00:01.000" end="00:04.200">
+              <span begin="00:01.000" end="00:02.400">無敵の笑顔で</span><span begin="00:02.400" end="00:04.200">荒らすメディア</span>
+            </p>
+            <p begin="00:05.000" end="00:08.000">
+              <span begin="00:05.000" end="00:06.500">知りたいその秘密</span><span begin="00:06.500" end="00:08.000">ミステリアス</span>
+            </p>
+          </div></body>
+        </tt>
+      `);
+    }
+    throw new Error(`Unexpected URL: ${address}`);
+  };
+
+  try {
+    const candidates = await fetchNeteaseCandidate({
+      title: 'アイドル',
+      catalogTitle: 'アイドル',
+      artist: 'YOASOBI',
+      album: 'THE BOOK 3',
+      durationSeconds: 213,
+      searchTerm: 'アイドル YOASOBI'
+    });
+    assert.equal(candidates.length, 1);
+    assert.equal(candidates[0].provider, 'amll');
+    assert.equal(candidates[0].source, 'AMLL syllable lyrics');
+    assert.equal(candidates[0].isSyllableSynced, true);
+    assert.equal(candidates[0].trackId, '2034742057');
+    assert.equal(candidates[0].lines[0].hasWordSync, true);
+    assert.equal(candidates[0].lines[0].translation, '用无敌的笑容席卷媒体');
+    assert.equal(candidates[0].lines[1].translation, '想知道那神秘的秘密');
+    assert.match(candidates[0].contentHash, /^[0-9a-f]{16}$/);
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
+
+test('fetchTencentCandidate sends comm in musicu.fcg and upgrades matched QQ song via qq-lyrics TTML', async () => {
+  const previousFetch = global.fetch;
+  let searchComm = null;
+  let lyrComm = null;
+
+  global.fetch = async (url, options = {}) => {
+    const address = String(url);
+    assert.equal(options.headers?.Cookie, undefined);
+    if (address.includes('u.y.qq.com/cgi-bin/musicu.fcg')) {
+      const body = JSON.parse(options.body || '{}');
+      if (body.search) {
+        searchComm = body.comm;
+        return jsonResponse({
+          search: {
+            data: {
+              body: {
+                song: {
+                  list: [{
+                    id: 97773,
+                    mid: '0039MnYb0qxYhV',
+                    name: 'Starlight',
+                    singer: [{ name: 'Nova' }],
+                    album: { name: 'Sky' },
+                    interval: 195
+                  }]
+                }
+              }
+            }
+          }
+        });
+      }
+      if (body.lyr) {
+        lyrComm = body.comm;
+        return jsonResponse({
+          lyr: {
+            data: {
+              lyric: Buffer.from('[00:01.00]Starlight shining\n[00:05.00]Through the dark').toString('base64'),
+              trans: Buffer.from('[00:01.05]星光闪耀\n[00:05.05]穿越黑暗').toString('base64')
+            }
+          }
+        });
+      }
+    }
+    if (address.includes('amll-ttml-db@main/qq-lyrics/97773.ttml')) {
+      return textResponse(`
+        <tt xmlns="http://www.w3.org/ns/ttml" xml:lang="en">
+          <body><div>
+            <p begin="00:01.000" end="00:04.000">
+              <span begin="00:01.000" end="00:02.400">Starlight </span><span begin="00:02.400" end="00:04.000">shining</span>
+            </p>
+            <p begin="00:05.000" end="00:08.000">
+              <span begin="00:05.000" end="00:06.200">Through </span><span begin="00:06.200" end="00:08.000">the dark</span>
+            </p>
+          </div></body>
+        </tt>
+      `);
+    }
+    throw new Error(`Unexpected URL: ${address}`);
+  };
+
+  try {
+    const candidates = await fetchTencentCandidate({
+      title: 'Starlight',
+      catalogTitle: 'Starlight',
+      artist: 'Nova',
+      album: 'Sky',
+      durationSeconds: 195,
+      searchTerm: 'Starlight Nova'
+    });
+    assert.deepEqual(searchComm, {
+      ct: 11,
+      cv: 1003006,
+      v: 1003006,
+      os_ver: '12',
+      phonetype: '0',
+      devicelevel: '31',
+      tmeAppID: 'qqmusiclight',
+      g_tk: 0,
+      g_tk_new_20200303: 0
+    });
+    assert.deepEqual(lyrComm, searchComm);
+    assert.equal(candidates.length, 1);
+    assert.equal(candidates[0].provider, 'amll');
+    assert.equal(candidates[0].source, 'AMLL syllable lyrics');
+    assert.equal(candidates[0].isSyllableSynced, true);
+    assert.equal(candidates[0].trackId, '97773');
+    assert.equal(candidates[0].lines[0].hasWordSync, true);
+    assert.equal(candidates[0].lines[0].translation, '星光闪耀');
+    assert.equal(candidates[0].lines[1].translation, '穿越黑暗');
+    assert.match(candidates[0].contentHash, /^[0-9a-f]{16}$/);
   } finally {
     global.fetch = previousFetch;
   }

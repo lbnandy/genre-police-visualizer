@@ -1660,6 +1660,9 @@ function parseLrcLyrics(lrc, tlyric = null, sourceName = 'Synced lyrics', option
       text: mainText,
       hasWordSync: hasWord
     };
+    if (!hasWord && clearBound !== null) {
+      line.hasExplicitEnd = true;
+    }
     if (entry.translation) line.translation = entry.translation;
     if (hasWord) {
       const publicSyllables = syllables.map(toPublicSyllable);

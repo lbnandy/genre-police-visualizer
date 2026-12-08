@@ -29,13 +29,28 @@ const {
   computeLyricsContentHash
 } = require('./lyrics-parser');
 
-const PROVIDER_TIMEOUT_MS = 5000;
-const AGGREGATION_WINDOW_MS = 4500;
+const PROVIDER_TIMEOUT_MS = 5500;
+const AGGREGATION_WINDOW_MS = 5500;
 const COLD_START_AGGREGATION_WINDOW_MS = 7500;
-const APPLE_BROWSE_TIMEOUT_MS = 3500;
-const AMLL_TTML_TIMEOUT_MS = 2000;
+const APPLE_BROWSE_TIMEOUT_MS = 6000;
+const APPLE_BUNDLE_TIMEOUT_MS = 5000;
+const APPLE_BROWSE_MAX_BYTES = 256 * 1024;
+const AMLL_TTML_TIMEOUT_MS = 4500;
+const AMLL_TTML_DB_BASE = 'https://fastly.jsdelivr.net/gh/Steve-xmh/amll-ttml-db@main';
 const LYRICS_CACHE_CAPACITY = 48;
 const NEGATIVE_COOLDOWN_MS = 8000;
+
+const TENCENT_MUSICU_COMM = Object.freeze({
+  ct: 11,
+  cv: 1003006,
+  v: 1003006,
+  os_ver: '12',
+  phonetype: '0',
+  devicelevel: '31',
+  tmeAppID: 'qqmusiclight',
+  g_tk: 0,
+  g_tk_new_20200303: 0
+});
 
 const PROVIDER_TIER_PRIORITY = Object.freeze({
   amll: 4,
@@ -353,6 +368,112 @@ function resetAmllDevTokenCache() {
   appleDevTokenInflight = null;
 }
 
+async function fetchAppleIndexBundlePaths(url, timeoutMs = APPLE_BROWSE_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: sanitizeHeadersNoCookie({
+        Accept: 'text/html, */*',
+        Referer: 'https://music.apple.com/'
+      })
+    });
+    if (!response.ok) {
+      const err = new Error(`Lyrics HTTP ${response.status}`);
+      err.status = response.status;
+      throw err;
+    }
+
+    if (typeof response.body?.getReader !== 'function') {
+      const html = await response.text();
+      return [...new Set(html.match(SCRIPT_SRC_RE) || [])];
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let html = '';
+    let bytesRead = 0;
+    let streamDone = false;
+
+    try {
+      while (bytesRead < APPLE_BROWSE_MAX_BYTES) {
+        const { done, value } = await reader.read();
+        if (done) {
+          streamDone = true;
+          break;
+        }
+        if (value) {
+          if (typeof value === 'string') {
+            bytesRead += Buffer.byteLength(value, 'utf8');
+            html += value;
+          } else {
+            bytesRead += value.byteLength || value.length || 0;
+            html += decoder.decode(value, { stream: true });
+          }
+        }
+        const matches = html.match(SCRIPT_SRC_RE);
+        if (matches && matches.length > 0) {
+          controller.abort();
+          await reader.cancel().catch(() => {});
+          return [...new Set(matches)];
+        }
+      }
+      html += decoder.decode();
+      if (!streamDone) {
+        controller.abort();
+        await reader.cancel().catch(() => {});
+      }
+      return [...new Set(html.match(SCRIPT_SRC_RE) || [])];
+    } finally {
+      try {
+        reader.releaseLock?.();
+      } catch {
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchAmllTtmlByUrl(url, matchScore, trackId) {
+  let ttml;
+  try {
+    ttml = await fetchText(url, {}, { timeoutMs: AMLL_TTML_TIMEOUT_MS });
+  } catch {
+    return null;
+  }
+  const parsed = parseTtmlLyrics(ttml, 'AMLL syllable lyrics');
+  if (!parsed || isEffectivelyInstrumentalOrEmpty(parsed)) return null;
+  const source = parsed.isSyllableSynced ? 'AMLL syllable lyrics' : 'AMLL synced lyrics';
+  const candidate = {
+    ...parsed,
+    source,
+    provider: 'amll',
+    trackId: String(trackId),
+    matchScore
+  };
+  candidate.contentHash = computeLyricsContentHash(candidate);
+  return candidate;
+}
+
+function finalizeAmllFallbackCandidate(candidate, auxTransPairs) {
+  if (!candidate?.isSyllableSynced) return null;
+  if (!hasAnyTranslation(candidate) && Array.isArray(auxTransPairs) && auxTransPairs.length > 0) {
+    candidate.lines = alignTranslationsMonotonic(candidate.lines, auxTransPairs, 1350);
+  }
+  candidate.provider = 'amll';
+  candidate.source = 'AMLL syllable lyrics';
+  if (Array.isArray(auxTransPairs) && auxTransPairs.length > 0) {
+    candidate._auxTransPairs = auxTransPairs;
+  }
+  candidate.contentHash = computeLyricsContentHash(candidate);
+  return candidate;
+}
+
 async function getAppleMusicDevToken(storefrontHint = 'cn') {
   const nowSecs = Math.floor(Date.now() / 1000);
   if (isDevTokenValid(cachedAppleDevToken, nowSecs)) {
@@ -369,22 +490,22 @@ async function getAppleMusicDevToken(storefrontHint = 'cn') {
     }
 
     for (const sf of storefronts) {
-      let html;
+      let bundlePaths;
       try {
-        html = await fetchText(`https://music.apple.com/${sf}/browse`, {
-          Referer: 'https://music.apple.com/'
-        }, { timeoutMs: APPLE_BROWSE_TIMEOUT_MS });
+        bundlePaths = await fetchAppleIndexBundlePaths(
+          `https://music.apple.com/${sf}/browse`,
+          APPLE_BROWSE_TIMEOUT_MS
+        );
       } catch {
         continue;
       }
 
-      const bundlePaths = [...new Set(html.match(SCRIPT_SRC_RE) || [])];
       for (const bundlePath of bundlePaths) {
         let jsText;
         try {
           jsText = await fetchText(`https://music.apple.com${bundlePath}`, {
             Referer: 'https://music.apple.com/'
-          }, { timeoutMs: APPLE_BROWSE_TIMEOUT_MS });
+          }, { timeoutMs: APPLE_BUNDLE_TIMEOUT_MS });
         } catch {
           continue;
         }
@@ -458,24 +579,12 @@ async function fetchAmllCandidate(context) {
 
   for (const entry of ranked) {
     const aid = entry.candidate.id;
-    const ttmlUrl = `https://fastly.jsdelivr.net/gh/Steve-xmh/amll-ttml-db@main/am-lyrics/${aid}.ttml`;
-    let ttml;
-    try {
-      ttml = await fetchText(ttmlUrl, {}, { timeoutMs: AMLL_TTML_TIMEOUT_MS });
-    } catch {
-      continue;
-    }
-    const parsed = parseTtmlLyrics(ttml, 'AMLL syllable lyrics');
-    if (!parsed || isEffectivelyInstrumentalOrEmpty(parsed)) continue;
-    const source = parsed.isSyllableSynced ? 'AMLL syllable lyrics' : 'AMLL synced lyrics';
-    const candidate = {
-      ...parsed,
-      source,
-      provider: 'amll',
-      trackId: aid,
-      matchScore: entry.score
-    };
-    candidate.contentHash = computeLyricsContentHash(candidate);
+    const candidate = await fetchAmllTtmlByUrl(
+      `${AMLL_TTML_DB_BASE}/am-lyrics/${aid}.ttml`,
+      entry.score,
+      aid
+    );
+    if (!candidate) continue;
     results.push(candidate);
     if (candidate.isSyllableSynced) break;
   }
@@ -551,9 +660,10 @@ async function fetchNeteaseCandidate(context) {
 
   for (const entry of topEntries) {
     const sid = entry.candidate.id;
+    const sidStr = String(sid ?? '').trim();
     const lyricUrl = new URL('https://music.163.com/api/song/lyric');
     lyricUrl.searchParams.set('os', 'pc');
-    lyricUrl.searchParams.set('id', String(sid));
+    lyricUrl.searchParams.set('id', sidStr);
     lyricUrl.searchParams.set('lv', '-1');
     lyricUrl.searchParams.set('kv', '-1');
     lyricUrl.searchParams.set('tv', '-1');
@@ -563,11 +673,10 @@ async function fetchNeteaseCandidate(context) {
     lyricUrl.searchParams.set('yrv', '-1');
 
     const payload = await fetchJson(lyricUrl, headers).catch(() => null);
-    if (!payload) continue;
 
     const yrcRaw = String(payload?.yrc?.lyric || '').trim();
     const lrcRaw = String(payload?.lrc?.lyric || '').trim();
-    if ((payload.nolyric || payload.pureMusic) && !yrcRaw && !lrcRaw) continue;
+    if (payload && (payload.nolyric || payload.pureMusic) && !yrcRaw && !lrcRaw) continue;
 
     const auxSources = [
       { raw: payload?.ytlrc?.lyric, isTranslation: true },
@@ -606,6 +715,21 @@ async function fetchNeteaseCandidate(context) {
         break;
       }
     }
+
+    if (/^\d+$/.test(sidStr)) {
+      const amllCandidate = await fetchAmllTtmlByUrl(
+        `${AMLL_TTML_DB_BASE}/ncm-lyrics/${sidStr}.ttml`,
+        entry.score,
+        sidStr
+      );
+      const upgradedAmll = finalizeAmllFallbackCandidate(amllCandidate, auxTransPairs);
+      if (upgradedAmll) {
+        results.push(upgradedAmll);
+        break;
+      }
+    }
+
+    if (!payload) continue;
 
     if (!bestLineFallback && lrcRaw) {
       const parsed = parseLrcLyrics(lrcRaw, selectedAux || null, 'NETEASE synced lyrics');
@@ -676,6 +800,7 @@ function cleanQqSecondaryLrc(raw) {
 async function fetchTencentSearchSongs(searchTerm) {
   try {
     const payload = {
+      comm: TENCENT_MUSICU_COMM,
       search: {
         module: 'music.search.SearchCgiService',
         method: 'DoSearchForQQMusicDesktop',
@@ -733,6 +858,7 @@ async function fetchTencentLyricPayload(songmid) {
     }, {
       method: 'POST',
       body: JSON.stringify({
+        comm: TENCENT_MUSICU_COMM,
         lyr: {
           module: 'music.musichallSong.PlayLyricInfo',
           method: 'GetPlayLyricInfo',
@@ -774,13 +900,14 @@ async function fetchTencentCandidate(context) {
 
   const candidates = rows
     .map((row) => {
-      const songmid = String(row?.mid || row?.songmid || row?.id || '').trim();
+      const songId = String(row?.id || row?.songid || '').trim();
+      const songmid = String(row?.mid || row?.songmid || songId || '').trim();
       if (!songmid) return null;
       const title = stripSearchMarkup(row.name || row.title || row.songname || row.songorig || '');
       const artist = (row.singer || []).map((entry) => stripSearchMarkup(entry?.name || '')).filter(Boolean).join(', ');
       const album = stripSearchMarkup(row.album?.name || row.albumname || '');
       const durationSec = Number(row.interval || 0);
-      return { songmid, title, artist, album, durationSec };
+      return { songmid, songId, title, artist, album, durationSec };
     })
     .filter(Boolean);
 
@@ -799,20 +926,35 @@ async function fetchTencentCandidate(context) {
 
   for (const entry of topEntries) {
     const mid = entry.candidate.songmid;
-    const node = await fetchTencentLyricPayload(mid);
+    const songId = entry.candidate.songId;
+    const amllPromise = /^\d+$/.test(songId)
+      ? fetchAmllTtmlByUrl(`${AMLL_TTML_DB_BASE}/qq-lyrics/${songId}.ttml`, entry.score, songId)
+      : Promise.resolve(null);
+    const [node, amllCandidate] = await Promise.all([
+      fetchTencentLyricPayload(mid),
+      amllPromise
+    ]);
+
+    const decodedTrans = cleanQqSecondaryLrc(decodeTencentLyric(node?.trans));
+    const auxTransPairs = decodedTrans
+      ? parseLrcTimestampMapWithClears(decodedTrans, { stripCredits: true }).pairs
+      : [];
+
+    const upgradedAmll = finalizeAmllFallbackCandidate(amllCandidate, auxTransPairs);
+    if (upgradedAmll) {
+      results.push(upgradedAmll);
+      break;
+    }
+
     const decodedLrc = decodeTencentLyric(node?.lyric);
     if (!decodedLrc || !decodedLrc.includes('[')) continue;
 
-    const decodedTrans = cleanQqSecondaryLrc(decodeTencentLyric(node?.trans));
     const decodedRoma = cleanQqSecondaryLrc(decodeTencentLyric(node?.roma));
     const secondary = decodedTrans || decodedRoma || null;
 
     const parsed = parseLrcLyrics(decodedLrc, secondary, 'QQ MUSIC synced lyrics');
     if (!parsed || isEffectivelyInstrumentalOrEmpty(parsed)) continue;
 
-    const auxTransPairs = decodedTrans
-      ? parseLrcTimestampMapWithClears(decodedTrans, { stripCredits: true }).pairs
-      : [];
     const source = parsed.isSyllableSynced ? 'QQ MUSIC syllable lyrics' : 'QQ MUSIC synced lyrics';
     const candidate = {
       ...parsed,
@@ -933,7 +1075,12 @@ function hasAnyTranslation(lyrics) {
 
 function extractBackfillTranslationPairs(candidates) {
   const ordered = candidates
-    .filter((c) => c && (c.provider === 'netease' || c.provider === 'tencent'))
+    .filter((c) => c && (
+      c.provider === 'netease'
+      || c.provider === 'tencent'
+      || (Array.isArray(c._auxTransPairs) && c._auxTransPairs.length > 0)
+      || hasAnyTranslation(c)
+    ))
     .sort((a, b) => (PROVIDER_TIER_PRIORITY[b.provider] || 0) - (PROVIDER_TIER_PRIORITY[a.provider] || 0)
       || (b.matchScore || 0) - (a.matchScore || 0));
 

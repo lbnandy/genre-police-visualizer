@@ -254,3 +254,37 @@ test('alignTranslationsMonotonic and computeLyricsContentHash behave determinist
   );
   assert.equal(units.map((u) => u.text).join(''), 'In the night');
 });
+
+test('parseLrcLyrics sets hasExplicitEnd only on line-only entries bounded by an empty clear timestamp', () => {
+  const lrc = [
+    '[00:01.00]Bounded line',
+    '[00:03.20]',
+    '[00:12.00]Uncapped long vocal line',
+    '[00:20.00]<00:20.00>Word <00:21.00>synced<00:22.00>',
+    '[00:23.00]',
+    '[00:30.00]Final uncapped line'
+  ].join('\n');
+
+  const parsed = parseLrcLyrics(lrc, null, 'LRCLIB synced lyrics');
+  assert.ok(parsed);
+  assert.equal(parsed.lines.length, 4);
+
+  // Bounded by empty [00:03.20] clear timestamp -> hasExplicitEnd: true
+  assert.equal(parsed.lines[0].hasWordSync, false);
+  assert.equal(parsed.lines[0].endMs, 3200);
+  assert.equal(parsed.lines[0].hasExplicitEnd, true);
+
+  // No clear timestamp before [00:20.00] -> endMs capped at +4000ms, hasExplicitEnd omitted
+  assert.equal(parsed.lines[1].hasWordSync, false);
+  assert.equal(parsed.lines[1].endMs, 16000);
+  assert.equal(parsed.lines[1].hasExplicitEnd, undefined);
+
+  // Word-synced Enhanced LRC line -> hasExplicitEnd omitted even with following clear timestamp
+  assert.equal(parsed.lines[2].hasWordSync, true);
+  assert.equal(parsed.lines[2].hasExplicitEnd, undefined);
+
+  // Final line with no clear timestamp -> endMs capped at +4000ms, hasExplicitEnd omitted
+  assert.equal(parsed.lines[3].hasWordSync, false);
+  assert.equal(parsed.lines[3].endMs, 34000);
+  assert.equal(parsed.lines[3].hasExplicitEnd, undefined);
+});
