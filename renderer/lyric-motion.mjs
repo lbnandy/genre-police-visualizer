@@ -1,5 +1,9 @@
 const DENSE_SCRIPT = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u;
 const clamp01 = (value) => Math.max(0, Math.min(1, Number(value) || 0));
+const smoothstep01 = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+
+const ROUNDED_LYRIC_MODES = new Set(['future-bass', 'kawaii-bass', 'house', 'trance', 'rnb', 'pop', 'j-pop']);
+const HARD_LYRIC_MODES = new Set(['hardcore', 'hardstyle', 'metal', 'dubstep', 'trap', 'breakbeat', 'phonk']);
 
 export const LYRIC_ANIMATION_HEADSTART_MS = 100;
 export const LYRIC_SWEEP_HEADSTART_MS = 100;
@@ -119,6 +123,9 @@ function normalizeOptionalLineFields(line, atMs) {
   if (typeof line.hasWordSync === 'boolean') {
     preserved.hasWordSync = line.hasWordSync;
   }
+  if (typeof line.hasExplicitEnd === 'boolean') {
+    preserved.hasExplicitEnd = line.hasExplicitEnd;
+  }
   if (Array.isArray(line.syllables)) {
     preserved.syllables = line.syllables;
   }
@@ -184,8 +191,8 @@ export function lyricUnitMotion(progress, unit, mode = 'electronic') {
   const active = raw >= 0 && raw <= 1;
   const wave = active ? Math.sin(phase * Math.PI) : 0;
   const softWave = wave * wave * (3 - 2 * wave);
-  const rounded = ['future-bass', 'kawaii-bass', 'house', 'trance', 'rnb', 'pop', 'j-pop'].includes(mode);
-  const hard = ['hardcore', 'hardstyle', 'metal', 'dubstep', 'trap', 'breakbeat', 'phonk'].includes(mode);
+  const rounded = ROUNDED_LYRIC_MODES.has(mode);
+  const hard = HARD_LYRIC_MODES.has(mode);
   const lift = rounded ? 3.8 : hard ? 2.6 : 3.2;
   const grow = rounded ? 0.065 : hard ? 0.038 : 0.05;
   return {
@@ -226,6 +233,108 @@ export function unitSweepProgressAt(unit, timeMs) {
   }
   const dur = Math.max(25, endMs - startMs);
   return clamp01((timeMs - startMs) / dur);
+}
+
+export function computeUnitVisualStates(units = [], wordTimeMs = 0, mode = 'electronic') {
+  if (!Array.isArray(units) || !units.length) return [];
+  const rounded = ROUNDED_LYRIC_MODES.has(mode);
+  const hard = HARD_LYRIC_MODES.has(mode);
+  const baseLift = rounded ? 3.8 : hard ? 2.6 : 3.2;
+  const baseGrow = rounded ? 0.065 : hard ? 0.038 : 0.05;
+  const baseBrightness = rounded ? 0.42 : 0.32;
+  const baseGlow = rounded ? 9 : 7;
+
+  return units.map((unit, index) => {
+    if (!unit || unit.space) {
+      return {
+        index,
+        sweepProgress: 0,
+        opacity: 0,
+        mask: 'none',
+        active: false,
+        y: 0,
+        scaleX: 1,
+        scaleY: 1,
+        brightness: 1,
+        glow: 0
+      };
+    }
+    const startMs = Number(unit.startMs);
+    const endMs = Number(unit.endMs);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+      return {
+        index,
+        sweepProgress: 0,
+        opacity: 0,
+        mask: 'none',
+        active: false,
+        y: 0,
+        scaleX: 1,
+        scaleY: 1,
+        brightness: 1,
+        glow: 0
+      };
+    }
+
+    const p = unitSweepProgressAt(unit, wordTimeMs);
+    let opacity = 0;
+    let mask = 'none';
+    if (p <= 0.002) {
+      opacity = 0;
+      mask = 'none';
+    } else if (p >= 0.996) {
+      opacity = 1;
+      mask = 'none';
+    } else {
+      const charCount = Math.max(1, [...String(unit.text || '')].length);
+      const featherPct = charCount <= 1
+        ? 36
+        : Math.max(16, Math.min(40, Math.round(48 / Math.sqrt(charCount))));
+      const totalTravel = 100 + featherPct;
+      const edgeCenter = -featherPct * 0.5 + p * totalTravel;
+      const lo = edgeCenter - featherPct * 0.5;
+      const hi = edgeCenter + featherPct * 0.5;
+      opacity = 1;
+      mask = `linear-gradient(90deg, #000 ${lo.toFixed(1)}%, transparent ${hi.toFixed(1)}%)`;
+    }
+
+    const dur = Math.max(60, endMs - startMs);
+    const isEmphasized = Boolean(unit.isSustained || unit.isExplicitEmphasis || dur >= 450);
+    const riseMs = Math.min(dur * 0.45, 160);
+    const riseDenom = Math.max(20, riseMs);
+
+    let envelope = 0;
+    if (wordTimeMs >= startMs && wordTimeMs <= endMs) {
+      const rise = smoothstep01((wordTimeMs - startMs) / riseDenom);
+      envelope = isEmphasized
+        ? rise
+        : rise * (0.72 + 0.28 * Math.sin(p * Math.PI));
+    } else if (wordTimeMs > endMs) {
+      const afterMs = wordTimeMs - endMs;
+      const releaseMs = isEmphasized ? 210 : 145;
+      if (afterMs < releaseMs) {
+        const endRise = smoothstep01((endMs - startMs) / riseDenom);
+        const releaseStart = endRise * (isEmphasized ? 1 : 0.72);
+        envelope = releaseStart * (1 - smoothstep01(afterMs / releaseMs));
+      }
+    }
+
+    const active = envelope > 0.004;
+    const lift = isEmphasized ? baseLift * 1.28 : baseLift;
+    const grow = isEmphasized ? baseGrow * 1.28 : baseGrow;
+    return {
+      index,
+      sweepProgress: p,
+      opacity,
+      mask,
+      active,
+      y: active ? -lift * envelope : 0,
+      scaleX: active ? 1 + grow * envelope * 0.5 : 1,
+      scaleY: active ? 1 + grow * envelope : 1,
+      brightness: active ? 1 + envelope * baseBrightness * (isEmphasized ? 1.2 : 1) : 1,
+      glow: active ? envelope * baseGlow * (isEmphasized ? 1.25 : 1) : 0
+    };
+  });
 }
 
 export function computeSyllableRevealProgress(units = [], timeMs = 0, lyricTextWidth = 1) {
@@ -358,6 +467,27 @@ function lineIsBgActiveAt(line, tLineMs, mainEndMs, vocalEndMs) {
   return false;
 }
 
+function lineVocalActivityAt(line, timeMs) {
+  if (!line?.hasWordSync || !Array.isArray(line.units) || !line.units.length) {
+    return { singingNow: false, lastStartedMs: -Infinity };
+  }
+  let singingNow = false;
+  let lastStartedMs = -Infinity;
+  for (const unit of line.units) {
+    if (!unit || unit.space) continue;
+    const startMs = Number(unit.startMs);
+    const endMs = Number(unit.endMs);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+    if (timeMs >= startMs && timeMs < endMs) {
+      singingNow = true;
+    }
+    if (startMs <= timeMs && startMs > lastStartedMs) {
+      lastStartedMs = startMs;
+    }
+  }
+  return { singingNow, lastStartedMs };
+}
+
 export function createLyricsDisplayState(lines = [], trackDurationMs = 0) {
   const timeline = buildLyricSweepTimeline(lines, trackDurationMs);
   const preparedLines = timeline.map((line) => {
@@ -374,13 +504,19 @@ export function createLyricsDisplayState(lines = [], trackDurationMs = 0) {
       && Array.isArray(line.units)
       && line.units.some((unit) => unit && !unit.space && Number.isFinite(Number(unit.startMs)) && Number.isFinite(Number(unit.endMs)))
     );
+    const hasExplicitEnd = Boolean(line.hasExplicitEnd);
+    const hasSyntheticLrcEnd = !hasWordSync
+      && !hasExplicitEnd
+      && (line.hasExplicitEnd === false || line.hasWordSync === false);
     return {
       ...line,
       atMs,
       vocalStartMs,
       vocalEndMs,
       mainEndMs,
-      hasWordSync
+      hasWordSync,
+      hasExplicitEnd,
+      hasSyntheticLrcEnd
     };
   });
 
@@ -534,8 +670,14 @@ export function stepLyricsDisplay(state, rawPlayheadMs = 0) {
       if (line.atMs > tLineMs + 10000) break;
       continue;
     }
-    const lineEndMs = line.vocalEndMs;
     const nextLine = lines[i + 1];
+    const lineEndMs = (
+      line.hasSyntheticLrcEnd
+      && !line.interludeAfterLine
+      && (!nextLine || (nextLine.vocalStartMs - line.vocalEndMs) < LYRIC_INTERLUDE_MIN_MS)
+    )
+      ? Math.max(line.vocalEndMs, line.atMs + Math.max(250, Number(line.sweepDurationMs) || 4000))
+      : line.vocalEndMs;
     let effectiveEndMs;
     if (nextLine) {
       const ns = nextLine.vocalStartMs;
@@ -597,6 +739,8 @@ export function stepLyricsDisplay(state, rawPlayheadMs = 0) {
     }
   }
 
+  const rawWordTimeMs = playheadMs + LYRIC_SWEEP_HEADSTART_MS;
+
   let anchorIdx;
   if (interludeVis) {
     anchorIdx = interludeAfter < 0 ? 0 : Math.min(interludeAfter + 1, lines.length - 1);
@@ -604,7 +748,16 @@ export function stepLyricsDisplay(state, rawPlayheadMs = 0) {
     if (tLineMs >= lines[active1].mainEndMs - LYRIC_MAX_END_TIME_OFFSET_MS) {
       anchorIdx = active2;
     } else {
-      anchorIdx = active1;
+      const act1 = lineVocalActivityAt(lines[active1], rawWordTimeMs);
+      const act2 = lineVocalActivityAt(lines[active2], rawWordTimeMs);
+      if (act1.singingNow !== act2.singingNow) {
+        anchorIdx = act2.singingNow ? active2 : active1;
+      } else if (!act1.singingNow && !act2.singingNow
+        && Number.isFinite(act1.lastStartedMs) && Number.isFinite(act2.lastStartedMs)) {
+        anchorIdx = act2.lastStartedMs > act1.lastStartedMs ? active2 : active1;
+      } else {
+        anchorIdx = active1;
+      }
     }
   } else if (active1 >= 0) {
     anchorIdx = active1;
@@ -620,7 +773,6 @@ export function stepLyricsDisplay(state, rawPlayheadMs = 0) {
     anchorIdx = lastPast >= 0 ? lastPast : 0;
   }
 
-  const rawWordTimeMs = playheadMs + LYRIC_SWEEP_HEADSTART_MS;
   let anchorWordTimeMs = rawWordTimeMs;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
@@ -676,7 +828,9 @@ export function stepLyricsDisplay(state, rawPlayheadMs = 0) {
   }
 
   const currentLine = lines[anchorIdx];
-  const lineSpanMs = Math.max(250, currentLine.mainEndMs - currentLine.atMs);
+  const lineSpanMs = currentLine.hasWordSync || currentLine.hasExplicitEnd
+    ? Math.max(250, currentLine.mainEndMs - currentLine.atMs)
+    : Math.max(250, Number(currentLine.sweepDurationMs) || (currentLine.mainEndMs - currentLine.atMs));
   const lineProgress = anchorWordTimeMs <= currentLine.atMs
     ? 0
     : clamp01((anchorWordTimeMs - currentLine.atMs) / lineSpanMs);

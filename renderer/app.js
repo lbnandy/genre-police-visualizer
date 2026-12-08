@@ -12,6 +12,7 @@ import {
   buildLyricUnitTimeline,
   computeInterludeReveal,
   computeSyllableRevealProgress,
+  computeUnitVisualStates,
   createLyricsDisplayState,
   lyricLineInkWidth,
   lyricUnitMotion,
@@ -2366,6 +2367,7 @@ function setLyricSweepEnabled(enabled, { persist = false } = {}) {
   if (!lyricSweepEnabled) {
     setLyricSweepProgress(1);
     updateLyricUnitMotion(-1, -1);
+    clearPerUnitWordSyncVisuals();
   }
   if (persist) window.genrePolice.setConfig({ lyricSweepEnabled }).catch(() => {});
 }
@@ -2410,7 +2412,8 @@ function setLyricText(text, {
     ? (Number.isFinite(layoutStartTop) ? layoutStartTop : hud.getBoundingClientRect().top)
     : null;
   const trackContext = `${currentDisplayContent?.title || ''} ${currentDisplayContent?.artist || ''}`;
-  const useWordUnits = Boolean(hasWordSync && Array.isArray(units) && units.length);
+  const useWordUnits = Boolean(!isInterlude && hasWordSync && Array.isArray(units) && units.length);
+  lyricsPanel.dataset.wordSync = String(useWordUnits);
   currentLyricRenderSpec = text || isInterlude
     ? {
       text: String(text || ''),
@@ -2576,17 +2579,18 @@ function remeasureCurrentLyricLine({ layoutStartTop = null, animateLayout = fals
   }
 }
 
-function setLyricSweepProgress(value) {
+function setLyricSweepProgress(value, { translationValue = value } = {}) {
   const normalized = clamp(Number(value) || 0);
+  const translationNormalized = clamp(Number(translationValue) || 0);
   lyricsPanel.classList.toggle('sweep-complete', normalized >= 0.998);
-  const revealDistance = (width, fadeWidth, progress = normalized) => progress >= 0.999
-    ? width + fadeWidth
-    : width * progress;
+  const revealDistance = (width, fadeWidth, progress = normalized) => (
+    progress <= 0 ? 0 : (width + fadeWidth) * progress
+  );
   setDynamicStyleProperty(lyricsPanel, '--lyric-progress', `${(normalized * 100).toFixed(2)}%`);
   // Both lines use their actual rendered ink widths and the same normalized
   // provider-clock progress, so their left-to-right wipes finish together.
-  setDynamicStyleProperty(lyricsPanel, '--lyric-reveal-px', `${revealDistance(lyricTextWidth, lyricFadeWidth).toFixed(2)}px`);
-  setDynamicStyleProperty(lyricsPanel, '--lyric-translation-reveal-px', `${revealDistance(lyricTranslationWidth, lyricTranslationFadeWidth).toFixed(2)}px`);
+  setDynamicStyleProperty(lyricsPanel, '--lyric-reveal-px', `${revealDistance(lyricTextWidth, lyricFadeWidth, normalized).toFixed(2)}px`);
+  setDynamicStyleProperty(lyricsPanel, '--lyric-translation-reveal-px', `${revealDistance(lyricTranslationWidth, lyricTranslationFadeWidth, translationNormalized).toFixed(2)}px`);
 }
 
 function updateTitleOverflow() {
@@ -2687,6 +2691,94 @@ function updateLyricUnitMotion(progress, explicitUnitIndex = -1, explicitLocalPr
   current.element.classList.add('is-vocal-active');
 }
 
+function clearPerUnitWordSyncVisuals(units = lyricAnimatedUnits) {
+  if (activeLyricMotionUnit) {
+    activeLyricMotionUnit.element.classList.remove('is-vocal-active');
+    activeLyricMotionUnit.element.removeAttribute('style');
+    activeLyricMotionUnit = null;
+  }
+  for (const unit of units) {
+    if (!unit?.element) continue;
+    if (unit._visualCache) {
+      unit.element.classList.remove('is-vocal-active');
+      unit.element.removeAttribute('style');
+      unit._visualCache = null;
+    }
+  }
+}
+
+function applyPerUnitWordSyncVisuals(units, wordTimeMs, mode) {
+  if (!Array.isArray(units) || !units.length) return;
+  if (activeLyricMotionUnit) {
+    activeLyricMotionUnit.element.classList.remove('is-vocal-active');
+    activeLyricMotionUnit.element.removeAttribute('style');
+    activeLyricMotionUnit = null;
+  }
+  const states = computeUnitVisualStates(units, wordTimeMs, mode);
+  for (let i = 0; i < states.length; i += 1) {
+    const unit = units[i];
+    const state = states[i];
+    if (!unit?.element || !state) continue;
+    const el = unit.element;
+    const nextOpacity = state.opacity ? '1' : '0';
+    const nextMask = state.mask || 'none';
+    const nextActive = Boolean(state.active);
+    const nextY = nextActive ? `${state.y.toFixed(3)}px` : '0px';
+    const nextScaleX = nextActive ? state.scaleX.toFixed(4) : '1';
+    const nextScaleY = nextActive ? state.scaleY.toFixed(4) : '1';
+    const nextBrightness = nextActive ? state.brightness.toFixed(3) : '1';
+    const nextGlow = nextActive ? `${state.glow.toFixed(2)}px` : '0px';
+
+    let cache = unit._visualCache;
+    if (!cache) {
+      cache = {
+        opacity: '',
+        mask: '',
+        active: false,
+        y: '',
+        scaleX: '',
+        scaleY: '',
+        brightness: '',
+        glow: ''
+      };
+      unit._visualCache = cache;
+    }
+
+    if (cache.opacity !== nextOpacity) {
+      cache.opacity = nextOpacity;
+      el.style.setProperty('--unit-opacity', nextOpacity);
+    }
+    if (cache.mask !== nextMask) {
+      cache.mask = nextMask;
+      el.style.setProperty('--unit-mask', nextMask);
+    }
+    if (cache.y !== nextY) {
+      cache.y = nextY;
+      el.style.setProperty('--unit-y', nextY);
+    }
+    if (cache.scaleX !== nextScaleX) {
+      cache.scaleX = nextScaleX;
+      el.style.setProperty('--unit-scale-x', nextScaleX);
+    }
+    if (cache.scaleY !== nextScaleY) {
+      cache.scaleY = nextScaleY;
+      el.style.setProperty('--unit-scale-y', nextScaleY);
+    }
+    if (cache.brightness !== nextBrightness) {
+      cache.brightness = nextBrightness;
+      el.style.setProperty('--unit-brightness', nextBrightness);
+    }
+    if (cache.glow !== nextGlow) {
+      cache.glow = nextGlow;
+      el.style.setProperty('--unit-glow', nextGlow);
+    }
+    if (cache.active !== nextActive) {
+      cache.active = nextActive;
+      el.classList.toggle('is-vocal-active', nextActive);
+    }
+  }
+}
+
 function applyLyricFrameContent(frame, { layoutStartTop = null, reveal = false } = {}) {
   if (frame.mode === 'interlude') {
     setLyricText(frame.text, {
@@ -2710,6 +2802,7 @@ function applyLyricFrameSweep(frame) {
   if (frame.mode === 'empty') {
     setLyricSweepProgress(lyricSweepEnabled ? 0 : 1);
     updateLyricUnitMotion(-1);
+    clearPerUnitWordSyncVisuals();
     return;
   }
   if (frame.mode === 'interlude') {
@@ -2730,13 +2823,13 @@ function applyLyricFrameSweep(frame) {
     const reveal = computeSyllableRevealProgress(lyricAnimatedUnits, frame.wordTimeMs, lyricTextWidth);
     setLyricSweepProgress(lyricSweepEnabled ? reveal.progress : 1);
     if (lyricSweepEnabled) {
-      updateLyricUnitMotion(
-        reveal.progress,
-        reveal.activeUnitIndex >= 0 ? reveal.activeUnitIndex : -2,
-        reveal.activeUnitLocalProgress
+      applyPerUnitWordSyncVisuals(
+        lyricAnimatedUnits,
+        frame.wordTimeMs,
+        currentTheme.mode || 'electronic'
       );
     } else {
-      updateLyricUnitMotion(-1);
+      clearPerUnitWordSyncVisuals();
     }
     return;
   }
@@ -4311,6 +4404,9 @@ function updatePlayback(payload) {
   const displayDurationMs = clockResult?.durationMs || payload.durationMs;
   const ratio = displayDurationMs > 0 ? Math.max(0, Math.min(1, displayPositionMs / displayDurationMs)) : 0;
   progress.style.width = `${ratio * 100}%`;
+  if (clockResult?.snapped || clockResult?.seekDetected || clockResult?.pauseResumeToggled) {
+    renderSyncedLyrics(performance.now());
+  }
 }
 
 function syntheticDemoMetrics(metrics, time) {

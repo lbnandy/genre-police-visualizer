@@ -323,3 +323,201 @@ test('stepLyricsDisplay never triggers an interlude during trailing x-bg vocals'
   assert.equal(afterBg.lineIndex, 1);
   assert.equal(afterBg.lineProgress, 0);
 });
+
+test('computeUnitVisualStates drives centered-feather per-unit masks, subSpans, sustained lift, and overlapping release tails', async () => {
+  const { computeUnitVisualStates } = await import('../renderer/lyric-motion.mjs');
+  const units = [
+    { text: '天', startMs: 12494, endMs: 12680 },
+    { text: '国', startMs: 12680, endMs: 12860 },
+    {
+      text: 'beautiful',
+      startMs: 13000,
+      endMs: 14000,
+      subSpans: [
+        { fracStart: 0, fracEnd: 0.45, startMs: 13000, endMs: 13200 },
+        { fracStart: 0.45, fracEnd: 1.0, startMs: 13400, endMs: 14000 }
+      ]
+    },
+    { text: '夢', startMs: 14200, endMs: 15000, isSustained: true }
+  ];
+
+  // Before first unit starts: dark base, zero bleed, inactive
+  const before = computeUnitVisualStates(units, 12490, 'j-pop');
+  assert.equal(before[0].opacity, 0);
+  assert.equal(before[0].mask, 'none');
+  assert.equal(before[0].active, false);
+  assert.equal(before[0].y, 0);
+
+  // Midpoint of "天" [12494..12680] at 12587ms: centered 50% feather (32.0% -> 68.0%), next unit still dark
+  const midFirst = computeUnitVisualStates(units, 12587, 'j-pop');
+  assert.equal(midFirst[0].opacity, 1);
+  assert.equal(midFirst[0].active, true);
+  assert.ok(midFirst[0].y < -3.5);
+  const gradMatch = midFirst[0].mask.match(/#000 (-?\d+\.\d+)%, transparent (-?\d+\.\d+)%/);
+  assert.ok(gradMatch, `expected centered linear-gradient mask, got: ${midFirst[0].mask}`);
+  const lo = Number(gradMatch[1]);
+  const hi = Number(gradMatch[2]);
+  assert.ok(Math.abs((lo + hi) * 0.5 - 50) < 0.2, `expected midpoint 50%, got ${(lo + hi) * 0.5}%`);
+  assert.equal(midFirst[1].opacity, 0);
+  assert.equal(midFirst[1].mask, 'none');
+
+  // At exact endMs of "天" (12680ms): 100% solid bright immediately (mask: 'none')
+  const endFirst = computeUnitVisualStates(units, 12680, 'j-pop');
+  assert.equal(endFirst[0].opacity, 1);
+  assert.equal(endFirst[0].mask, 'none');
+  assert.equal(endFirst[0].active, true);
+
+  // 70ms into "国" (12750ms): "天" smoothly releases without jumping up while "国" simultaneously rises and sweeps
+  const overlap = computeUnitVisualStates(units, 12750, 'j-pop');
+  assert.equal(overlap[0].opacity, 1);
+  assert.equal(overlap[0].mask, 'none');
+  assert.equal(overlap[0].active, true);
+  assert.ok(overlap[0].y < 0 && overlap[0].y > endFirst[0].y, 'release tail decays smoothly from endMs level');
+  assert.equal(overlap[1].opacity, 1);
+  assert.notEqual(overlap[1].mask, 'none');
+  assert.equal(overlap[1].active, true);
+  assert.ok(overlap[1].y < 0);
+
+  // After "天" 145ms release window expires (12830ms): settles back to rest while staying solid bright
+  const settledFirst = computeUnitVisualStates(units, 12830, 'j-pop');
+  assert.equal(settledFirst[0].opacity, 1);
+  assert.equal(settledFirst[0].mask, 'none');
+  assert.equal(settledFirst[0].active, false);
+  assert.equal(settledFirst[0].y, 0);
+  assert.equal(settledFirst[0].scaleX, 1);
+  assert.equal(settledFirst[0].scaleY, 1);
+  assert.equal(settledFirst[0].brightness, 1);
+
+  // Piecewise subSpans unit "beautiful": holds sweep at 0.45 during breath pause [13200..13400]
+  const pauseA = computeUnitVisualStates(units, 13250, 'j-pop');
+  const pauseB = computeUnitVisualStates(units, 13350, 'j-pop');
+  assert.ok(Math.abs(pauseA[2].sweepProgress - 0.45) < 1e-6);
+  assert.equal(pauseA[2].mask, pauseB[2].mask);
+
+  // Sustained unit "夢" [14200..15000] holds elevated emphasis boost (> normal peak) and releases over 210ms
+  const sustainedHoldEarly = computeUnitVisualStates(units, 14450, 'j-pop')[3];
+  const sustainedHoldLate = computeUnitVisualStates(units, 14950, 'j-pop')[3];
+  assert.ok(sustainedHoldEarly.y < midFirst[0].y, 'sustained emphasis lifts higher than short syllable');
+  assert.ok(Math.abs(sustainedHoldEarly.y - sustainedHoldLate.y) < 1e-6, 'sustained emphasis holds flat across full note');
+  assert.ok(sustainedHoldLate.brightness > midFirst[0].brightness);
+
+  const sustainedMidRelease = computeUnitVisualStates(units, 15105, 'j-pop')[3];
+  assert.equal(sustainedMidRelease.active, true);
+  assert.ok(sustainedMidRelease.y < -2);
+  const sustainedAfterRelease = computeUnitVisualStates(units, 15220, 'j-pop')[3];
+  assert.equal(sustainedAfterRelease.active, false);
+  assert.equal(sustainedAfterRelease.y, 0);
+});
+
+test('stepLyricsDisplay switches call-and-response duets cleanly on each vocal entry without flickering in gaps', async () => {
+  const { createLyricsDisplayState, stepLyricsDisplay } = await import('../renderer/lyric-motion.mjs');
+
+  // Mirrors 天天天国地獄国 L12 ("天使と"...) and L13 ("悪魔と"...) alternating within overlapping line spans
+  const state = createLyricsDisplayState([
+    {
+      atMs: 25000,
+      endMs: 29500,
+      mainEndMs: 29500,
+      text: '天使と天国へ',
+      hasWordSync: true,
+      units: [
+        { text: '天', space: false, startMs: 25000, endMs: 25250 },
+        { text: '使', space: false, startMs: 25250, endMs: 25500 },
+        { text: 'と', space: false, startMs: 25500, endMs: 25800 },
+        { text: '天', space: false, startMs: 26750, endMs: 27000 },
+        { text: '国', space: false, startMs: 27000, endMs: 27300 },
+        { text: 'へ', space: false, startMs: 28250, endMs: 29500 }
+      ]
+    },
+    {
+      atMs: 25900,
+      endMs: 29200,
+      mainEndMs: 29200,
+      text: '悪魔と地獄へ',
+      isDuetSecondary: true,
+      hasWordSync: true,
+      units: [
+        { text: '悪', space: false, startMs: 25900, endMs: 26150 },
+        { text: '魔', space: false, startMs: 26150, endMs: 26400 },
+        { text: 'と', space: false, startMs: 26400, endMs: 26650 },
+        { text: '地', space: false, startMs: 27500, endMs: 27750 },
+        { text: '獄', space: false, startMs: 27750, endMs: 28100 },
+        { text: 'へ', space: false, startMs: 28800, endMs: 29200 }
+      ]
+    }
+  ], 35000);
+
+  // L12 sings "天使と" (playhead 25100 -> tWord 25200)
+  const firstCall = stepLyricsDisplay(state, 25100);
+  assert.equal(firstCall.lineIndex, 0);
+
+  // L12 pauses (25800..26750) while L13 sings "悪魔と" (playhead 25850 -> tWord 25950)
+  const firstResponse = stepLyricsDisplay(state, 25850);
+  assert.deepEqual(firstResponse.activeLines, [0, 1]);
+  assert.equal(firstResponse.lineIndex, 1);
+  assert.equal(firstResponse.triggerLineChange, true);
+
+  // Brief mutual gap (26650..26750): L13 started most recently (26400 > 25500), so stays on L13
+  const mutualGap = stepLyricsDisplay(state, 26600);
+  assert.equal(mutualGap.lineIndex, 1);
+  assert.equal(mutualGap.triggerLineChange, false);
+
+  // L12 resumes "天国" (playhead 26700 -> tWord 26800) while L13 pauses
+  const secondCall = stepLyricsDisplay(state, 26700);
+  assert.equal(secondCall.lineIndex, 0);
+  assert.equal(secondCall.triggerLineChange, true);
+
+  // L13 responds "地獄" (playhead 27450 -> tWord 27550) while L12 pauses
+  const secondResponse = stepLyricsDisplay(state, 27450);
+  assert.equal(secondResponse.lineIndex, 1);
+  assert.equal(secondResponse.triggerLineChange, true);
+
+  // When both sing simultaneously (playhead 28750 -> tWord 28850, L12 "へ" [28250..29500] and L13 "へ" [28800..29200]),
+  // active1 stays anchored until mainEndMs - 500ms (29000ms) handoff
+  const simultaneous = stepLyricsDisplay(state, 28750);
+  assert.equal(simultaneous.lineIndex, 0);
+  const endHandoff = stepLyricsDisplay(state, 28950);
+  assert.equal(endHandoff.lineIndex, 1);
+});
+
+test('stepLyricsDisplay sweeps 6.5s line-only LRC across its full sweepDurationMs while honoring explicit ends and >= 7s interludes', async () => {
+  const { createLyricsDisplayState, stepLyricsDisplay } = await import('../renderer/lyric-motion.mjs');
+
+  // 1) Plain LRC line (6.5s span, parser synthetic endMs capped at +4000ms, hasExplicitEnd: false)
+  const longLrcState = createLyricsDisplayState([
+    { atMs: 1000, endMs: 5000, hasExplicitEnd: false, hasWordSync: false, text: 'Held plain LRC line across six seconds' },
+    { atMs: 7500, endMs: 11500, hasExplicitEnd: false, hasWordSync: false, text: 'Second LRC line' }
+  ], 16000);
+
+  // At playhead 4900 (wordTime 5000): 4000 / 6500 = 0.615, NOT finished at 1.0!
+  const atFourSec = stepLyricsDisplay(longLrcState, 4900);
+  assert.equal(atFourSec.lineIndex, 0);
+  assert.ok(Math.abs(atFourSec.lineProgress - (4000 / 6500)) < 1e-4, `expected ~0.615, got ${atFourSec.lineProgress}`);
+
+  // At playhead 6000 (wordTime 6100): still sweeping line 0 at 5100 / 6500 = 0.785
+  const atFiveSec = stepLyricsDisplay(longLrcState, 6000);
+  assert.equal(atFiveSec.lineIndex, 0);
+  assert.ok(Math.abs(atFiveSec.lineProgress - (5100 / 6500)) < 1e-4, `expected ~0.785, got ${atFiveSec.lineProgress}`);
+
+  // At playhead 7400 (tLine 7500): hands off cleanly to line 1
+  const nextLine = stepLyricsDisplay(longLrcState, 7400);
+  assert.equal(nextLine.lineIndex, 1);
+
+  // 2) Explicit LRC clear-bound (hasExplicitEnd: true) still finishes at explicit endMs (3500ms)
+  const explicitEndState = createLyricsDisplayState([
+    { atMs: 1000, endMs: 3500, hasExplicitEnd: true, hasWordSync: false, text: 'Line cleared explicitly' },
+    { atMs: 7500, endMs: 11000, hasExplicitEnd: false, hasWordSync: false, text: 'After clear' }
+  ], 16000);
+  const atExplicitEnd = stepLyricsDisplay(explicitEndState, 3400);
+  assert.equal(atExplicitEnd.lineIndex, 0);
+  assert.equal(atExplicitEnd.lineProgress, 1);
+
+  // 3) >= 7s instrumental break after plain LRC still preserves vocalEndMs and triggers interlude
+  const interludeLrcState = createLyricsDisplayState([
+    { atMs: 1000, endMs: 5000, hasExplicitEnd: false, hasWordSync: false, text: 'Before long break' },
+    { atMs: 16000, endMs: 20000, hasExplicitEnd: false, hasWordSync: false, text: 'After long break' }
+  ], 25000);
+  const interludeFrame = stepLyricsDisplay(interludeLrcState, 5300);
+  assert.equal(interludeFrame.mode, 'interlude');
+  assert.equal(interludeFrame.interlude.visible, true);
+});
