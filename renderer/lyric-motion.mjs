@@ -1,4 +1,22 @@
 const DENSE_SCRIPT = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u;
+const clamp01 = (value) => Math.max(0, Math.min(1, Number(value) || 0));
+
+export const LYRIC_ANIMATION_HEADSTART_MS = 100;
+export const LYRIC_SWEEP_HEADSTART_MS = 100;
+export const LYRIC_INTERLUDE_MIN_MS = 7000;
+export const LYRIC_MAX_END_TIME_OFFSET_MS = 500;
+export const LYRIC_INTERLUDE_TEXT = '• • •';
+
+const LINE_AFTERGLOW_MS = 320;
+const LAST_LINE_AFTERGLOW_MS = 850;
+const LINE_HYSTERESIS_MS = 250;
+const WORD_CLAMP_BACKWARD_MS = 800;
+const INTERLUDE_ENTER_LATCHED_MS = 100;
+const INTERLUDE_ENTER_FRESH_MS = 220;
+const INTERLUDE_EXIT_LATCHED_MS = 450;
+const INTERLUDE_EXIT_FRESH_MS = 550;
+const INTERLUDE_FADE_IN_MS = 420;
+const INTERLUDE_FADE_OUT_MS = 350;
 
 const graphemes = (text) => {
   if (typeof Intl?.Segmenter === 'function') {
@@ -29,6 +47,16 @@ export function buildLyricUnitTimeline(text = '') {
     cursor += unit.weight;
     return { ...unit, start, end: cursor / total };
   });
+}
+
+export function buildInterludeUnits() {
+  return [
+    { text: '•', space: false, weight: 1, start: 0, end: 1 / 3, dotIndex: 0 },
+    { text: ' ', space: true, weight: 0.42, start: 1 / 3, end: 1 / 3 },
+    { text: '•', space: false, weight: 1, start: 1 / 3, end: 2 / 3, dotIndex: 1 },
+    { text: ' ', space: true, weight: 0.42, start: 2 / 3, end: 2 / 3 },
+    { text: '•', space: false, weight: 1, start: 2 / 3, end: 1, dotIndex: 2 }
+  ];
 }
 
 export function lyricLineInkWidth({
@@ -68,9 +96,48 @@ export function lyricVisualLeadMs(sweepDurationMs = 0, interludeAfterLine = fals
   return Math.round(Math.max(180, Math.min(360, 360 - Math.max(0, duration - 4800) * 0.05)));
 }
 
+function normalizeOptionalLineFields(line, atMs) {
+  const preserved = {};
+  if (Number.isFinite(Number(line.endMs)) && line.endMs != null) {
+    preserved.endMs = Math.max(atMs, Number(line.endMs));
+  }
+  if (Number.isFinite(Number(line.mainEndMs)) && line.mainEndMs != null) {
+    preserved.mainEndMs = Math.max(atMs, Number(line.mainEndMs));
+  }
+  if (typeof line.bgText === 'string' && line.bgText) {
+    preserved.bgText = line.bgText;
+  }
+  if (Number.isFinite(Number(line.bgStartMs)) && line.bgStartMs != null) {
+    preserved.bgStartMs = Math.max(0, Number(line.bgStartMs));
+  }
+  if (Number.isFinite(Number(line.bgEndMs)) && line.bgEndMs != null) {
+    preserved.bgEndMs = Math.max(0, Number(line.bgEndMs));
+  }
+  if (typeof line.isDuetSecondary === 'boolean') {
+    preserved.isDuetSecondary = line.isDuetSecondary;
+  }
+  if (typeof line.hasWordSync === 'boolean') {
+    preserved.hasWordSync = line.hasWordSync;
+  }
+  if (Array.isArray(line.syllables)) {
+    preserved.syllables = line.syllables;
+  }
+  if (Array.isArray(line.units)) {
+    preserved.units = line.units;
+  }
+  return preserved;
+}
+
 export function buildLyricSweepTimeline(lines = [], trackDurationMs = 0) {
   const normalized = Array.isArray(lines)
-    ? lines.map((line) => ({ ...line, atMs: Math.max(0, Number(line.atMs) || 0) }))
+    ? lines.map((line) => {
+      const atMs = Math.max(0, Number(line.atMs) || 0);
+      return {
+        ...line,
+        ...normalizeOptionalLineFields(line, atMs),
+        atMs
+      };
+    })
     : [];
   if (!normalized.length) return [];
   const gaps = normalized.slice(0, -1).map((line, index) => Math.max(0, normalized[index + 1].atMs - line.atMs));
@@ -128,5 +195,505 @@ export function lyricUnitMotion(progress, unit, mode = 'electronic') {
     scaleY: 1 + grow * softWave,
     brightness: 1 + softWave * (rounded ? 0.42 : 0.32),
     glow: softWave * (rounded ? 9 : 7)
+  };
+}
+
+export function unitSweepProgressAt(unit, timeMs) {
+  if (!unit) return 0;
+  const startMs = Number(unit.startMs);
+  const endMs = Number(unit.endMs);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return 0;
+  if (timeMs <= startMs) return 0;
+  if (timeMs >= endMs) return 1;
+  const subSpans = Array.isArray(unit.subSpans) ? unit.subSpans : null;
+  if (subSpans && subSpans.length > 1) {
+    for (const seg of subSpans) {
+      const segStart = Number(seg?.startMs);
+      const segEnd = Number(seg?.endMs);
+      if (!Number.isFinite(segStart) || !Number.isFinite(segEnd)) continue;
+      const fracStart = clamp01(seg.fracStart);
+      const fracEnd = clamp01(seg.fracEnd);
+      if (timeMs < segStart) {
+        return fracStart;
+      }
+      if (timeMs <= segEnd) {
+        const dur = Math.max(12, segEnd - segStart);
+        const local = clamp01((timeMs - segStart) / dur);
+        return clamp01(fracStart + (fracEnd - fracStart) * local);
+      }
+    }
+    return 1;
+  }
+  const dur = Math.max(25, endMs - startMs);
+  return clamp01((timeMs - startMs) / dur);
+}
+
+export function computeSyllableRevealProgress(units = [], timeMs = 0, lyricTextWidth = 1) {
+  if (!Array.isArray(units) || !units.length) {
+    return { progress: 0, activeUnitIndex: -1, activeUnitLocalProgress: 0 };
+  }
+  const width = Number(lyricTextWidth);
+  const usePixels = Number.isFinite(width) && width > 0;
+  let maxProgress = 0;
+  let activeUnitIndex = -1;
+  let activeUnitLocalProgress = 0;
+  let timedCount = 0;
+  let completedCount = 0;
+
+  for (let index = 0; index < units.length; index += 1) {
+    const unit = units[index];
+    if (!unit || unit.space) continue;
+    const startMs = Number(unit.startMs);
+    const endMs = Number(unit.endMs);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+    timedCount += 1;
+
+    let unitStart;
+    let unitEnd;
+    if (usePixels && Number.isFinite(unit.pixelLeft) && Number.isFinite(unit.pixelRight)) {
+      unitStart = clamp01(unit.pixelLeft / width);
+      unitEnd = clamp01(unit.pixelRight / width);
+    } else {
+      unitStart = clamp01(unit.start);
+      unitEnd = clamp01(unit.end ?? unitStart);
+    }
+    if (unitEnd < unitStart) unitEnd = unitStart;
+
+    const local = unitSweepProgressAt(unit, timeMs);
+    if (local >= 1) {
+      completedCount += 1;
+      if (unitEnd > maxProgress) maxProgress = unitEnd;
+    } else if (local > 0) {
+      const pos = unitStart + (unitEnd - unitStart) * local;
+      if (pos >= maxProgress) {
+        maxProgress = pos;
+        activeUnitIndex = index;
+        activeUnitLocalProgress = local;
+      } else if (activeUnitIndex < 0) {
+        activeUnitIndex = index;
+        activeUnitLocalProgress = local;
+      }
+    }
+  }
+
+  if (timedCount > 0 && completedCount === timedCount) {
+    return { progress: 1, activeUnitIndex: -1, activeUnitLocalProgress: 1 };
+  }
+  return {
+    progress: clamp01(maxProgress),
+    activeUnitIndex,
+    activeUnitLocalProgress: clamp01(activeUnitLocalProgress)
+  };
+}
+
+export function computeInterludeReveal(units = [], interludeProgress = 0) {
+  const p = clamp01(interludeProgress);
+  const dotProgress = [
+    clamp01(p * 3),
+    clamp01(p * 3 - 1),
+    clamp01(p * 3 - 2)
+  ];
+  const dots = Array.isArray(units) ? units.filter((u) => u && !u.space) : [];
+  if (p <= 0) {
+    return { progress: 0, activeUnitIndex: dots.length ? 0 : -1, activeUnitLocalProgress: 0, dotProgress };
+  }
+  if (p >= 1) {
+    return { progress: 1, activeUnitIndex: -1, activeUnitLocalProgress: 1, dotProgress };
+  }
+  const activeDot = Math.min(2, Math.floor(p * 3));
+  const segP = dotProgress[activeDot];
+  const dot = dots[activeDot];
+  const reveal = dot && Number.isFinite(dot.start) && Number.isFinite(dot.end)
+    ? clamp01(dot.start + (dot.end - dot.start) * segP)
+    : p;
+  return {
+    progress: reveal,
+    activeUnitIndex: activeDot < dots.length ? activeDot : -1,
+    activeUnitLocalProgress: segP,
+    dotProgress
+  };
+}
+
+function lineBgTimeRange(line) {
+  const bgStart = Number(line?.bgStartMs);
+  const bgEnd = Number(line?.bgEndMs);
+  if (Number.isFinite(bgStart) && Number.isFinite(bgEnd) && bgEnd > bgStart) {
+    return [bgStart, bgEnd];
+  }
+  return null;
+}
+
+function lineMainEndMs(line, atMs, vocalEndMs) {
+  const explicitMain = Number(line?.mainEndMs);
+  if (line?.mainEndMs != null && Number.isFinite(explicitMain) && explicitMain > 0) {
+    return Math.max(atMs, explicitMain);
+  }
+  if (line?.bgText || lineBgTimeRange(line)) {
+    let mainLastEnd = -Infinity;
+    const sources = Array.isArray(line?.syllables) && line.syllables.length
+      ? line.syllables
+      : Array.isArray(line?.units) ? line.units : [];
+    for (const item of sources) {
+      if (!item || item.space) continue;
+      const itemEnd = Number(item.endMs);
+      if (Number.isFinite(itemEnd) && itemEnd > mainLastEnd) {
+        mainLastEnd = itemEnd;
+      }
+    }
+    if (Number.isFinite(mainLastEnd) && vocalEndMs > mainLastEnd + 50) {
+      return Math.max(atMs, mainLastEnd);
+    }
+  }
+  return vocalEndMs;
+}
+
+function lineIsBgActiveAt(line, tLineMs, mainEndMs, vocalEndMs) {
+  const bg = lineBgTimeRange(line);
+  if (bg) {
+    return tLineMs >= bg[0] && tLineMs < bg[1];
+  }
+  if (line?.bgText) {
+    return vocalEndMs > mainEndMs + 50 && tLineMs >= mainEndMs && tLineMs < vocalEndMs;
+  }
+  return false;
+}
+
+export function createLyricsDisplayState(lines = [], trackDurationMs = 0) {
+  const timeline = buildLyricSweepTimeline(lines, trackDurationMs);
+  const preparedLines = timeline.map((line) => {
+    const atMs = Math.max(0, Number(line.atMs) || 0);
+    const bgRange = lineBgTimeRange(line);
+    const rawEndMs = line.endMs != null && Number.isFinite(Number(line.endMs)) && Number(line.endMs) > atMs
+      ? Number(line.endMs)
+      : atMs + Math.max(250, Number(line.sweepDurationMs) || 4000);
+    const vocalStartMs = bgRange ? Math.min(atMs, bgRange[0]) : atMs;
+    const vocalEndMs = bgRange ? Math.max(rawEndMs, bgRange[1]) : rawEndMs;
+    const mainEndMs = lineMainEndMs(line, atMs, vocalEndMs);
+    const hasWordSync = Boolean(
+      line.hasWordSync
+      && Array.isArray(line.units)
+      && line.units.some((unit) => unit && !unit.space && Number.isFinite(Number(unit.startMs)) && Number.isFinite(Number(unit.endMs)))
+    );
+    return {
+      ...line,
+      atMs,
+      vocalStartMs,
+      vocalEndMs,
+      mainEndMs,
+      hasWordSync
+    };
+  });
+
+  return {
+    lines: preparedLines,
+    trackDurationMs: Math.max(0, Number(trackDurationMs) || 0),
+    lineStates: preparedLines.map(() => ({ maxWordTimeMs: -1 })),
+    lastPlayheadMs: -1,
+    lastLinePlayheadMs: -1,
+    interludeLatched: null,
+    primaryActiveIdx: -1,
+    secondaryActiveIdx: -1,
+    lastAnchorIdx: 0,
+    lastLineKey: '',
+    initialized: false,
+    interlude: {
+      visible: false,
+      afterLineIdx: -1,
+      progress: 0,
+      scaleAlpha: 0,
+      text: LYRIC_INTERLUDE_TEXT
+    }
+  };
+}
+
+export function resetWordClamps(state) {
+  if (!state) return;
+  for (const lineState of state.lineStates) {
+    lineState.maxWordTimeMs = -1;
+  }
+  state.lastPlayheadMs = -1;
+  state.lastLinePlayheadMs = -1;
+}
+
+export function resetOnPauseResume(state) {
+  resetWordClamps(state);
+}
+
+export function stepLyricsDisplay(state, rawPlayheadMs = 0) {
+  if (!state || !Array.isArray(state.lines) || !state.lines.length) {
+    return {
+      mode: 'empty',
+      lineIndex: -1,
+      lineKey: 'empty',
+      line: null,
+      text: '',
+      translation: '',
+      wordTimeMs: 0,
+      lineProgress: 0,
+      hasWordSync: false,
+      interludeProgress: 0,
+      interlude: {
+        visible: false,
+        afterLineIdx: -1,
+        progress: 0,
+        scaleAlpha: 0,
+        text: LYRIC_INTERLUDE_TEXT
+      },
+      activeLines: [],
+      triggerLineChange: false
+    };
+  }
+
+  const playheadMs = Math.max(0, Number(rawPlayheadMs) || 0);
+  const lines = state.lines;
+
+  if (state.lastPlayheadMs >= 0 && playheadMs + WORD_CLAMP_BACKWARD_MS < state.lastPlayheadMs) {
+    for (const lineState of state.lineStates) {
+      lineState.maxWordTimeMs = -1;
+    }
+    state.lastPlayheadMs = playheadMs;
+  } else if (state.lastPlayheadMs < 0 || playheadMs > state.lastPlayheadMs) {
+    state.lastPlayheadMs = playheadMs;
+  }
+
+  let linePlayheadMs;
+  if (
+    state.lastLinePlayheadMs >= 0
+    && playheadMs < state.lastLinePlayheadMs
+    && (state.lastLinePlayheadMs - playheadMs) < LINE_HYSTERESIS_MS
+  ) {
+    linePlayheadMs = state.lastLinePlayheadMs;
+  } else {
+    state.lastLinePlayheadMs = playheadMs;
+    linePlayheadMs = playheadMs;
+  }
+
+  const tLineMs = linePlayheadMs + LYRIC_ANIMATION_HEADSTART_MS;
+
+  let interludeVis = false;
+  let interludeAfter = -1;
+  let interludeProg = 0;
+  let interludeEnv = 0;
+
+  const firstStartMs = lines[0].vocalStartMs;
+  const introLatched = state.interludeLatched !== null && state.interludeLatched.afterLineIdx === -1;
+  const introExitMs = introLatched
+    ? firstStartMs - INTERLUDE_EXIT_LATCHED_MS
+    : firstStartMs - INTERLUDE_EXIT_FRESH_MS;
+
+  if (firstStartMs >= LYRIC_INTERLUDE_MIN_MS && linePlayheadMs < introExitMs) {
+    interludeVis = true;
+    interludeAfter = -1;
+    const span = Math.max(100, introExitMs);
+    interludeProg = clamp01(linePlayheadMs / span);
+    const rem = Math.max(0, introExitMs - linePlayheadMs);
+    interludeEnv = rem < INTERLUDE_FADE_OUT_MS ? clamp01(rem / INTERLUDE_FADE_OUT_MS) : 1;
+  } else {
+    let maxPrevEndMs = 0;
+    for (let k = 0; k < lines.length - 1; k += 1) {
+      maxPrevEndMs = Math.max(maxPrevEndMs, lines[k].vocalEndMs);
+      const prevEndMs = maxPrevEndMs;
+      const nextStartMs = lines[k + 1].vocalStartMs;
+      const gapMs = nextStartMs - prevEndMs;
+      if (gapMs < LYRIC_INTERLUDE_MIN_MS) continue;
+      const wasThis = state.interludeLatched !== null && state.interludeLatched.afterLineIdx === k;
+      const enterMs = wasThis
+        ? prevEndMs + INTERLUDE_ENTER_LATCHED_MS
+        : prevEndMs + INTERLUDE_ENTER_FRESH_MS;
+      const exitMs = wasThis
+        ? nextStartMs - INTERLUDE_EXIT_LATCHED_MS
+        : nextStartMs - INTERLUDE_EXIT_FRESH_MS;
+      if (linePlayheadMs >= enterMs && linePlayheadMs < exitMs) {
+        interludeVis = true;
+        interludeAfter = k;
+        const effSpan = Math.max(100, exitMs - prevEndMs);
+        interludeProg = clamp01((linePlayheadMs - prevEndMs) / effSpan);
+        const into = linePlayheadMs - prevEndMs;
+        const rem = Math.max(0, exitMs - linePlayheadMs);
+        interludeEnv = clamp01(Math.min(into / INTERLUDE_FADE_IN_MS, rem / INTERLUDE_FADE_OUT_MS));
+        break;
+      }
+    }
+  }
+
+  state.interludeLatched = interludeVis ? { afterLineIdx: interludeAfter } : null;
+  state.interlude = {
+    visible: interludeVis,
+    afterLineIdx: interludeAfter,
+    progress: interludeProg,
+    scaleAlpha: interludeEnv,
+    text: LYRIC_INTERLUDE_TEXT
+  };
+
+  let active1 = -1;
+  let active2 = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const lineStartMs = line.vocalStartMs;
+    if (tLineMs < lineStartMs) {
+      if (line.atMs > tLineMs + 10000) break;
+      continue;
+    }
+    const lineEndMs = line.vocalEndMs;
+    const nextLine = lines[i + 1];
+    let effectiveEndMs;
+    if (nextLine) {
+      const ns = nextLine.vocalStartMs;
+      if (lineEndMs <= ns + 50) {
+        effectiveEndMs = Math.min(lineEndMs + LINE_AFTERGLOW_MS, ns);
+      } else {
+        const thirdLine = lines[i + 2];
+        const thirdEntered = Boolean(thirdLine && tLineMs >= thirdLine.vocalStartMs);
+        if (thirdEntered) {
+          const bgRange = lineBgTimeRange(line);
+          let bgHoldEndMs = -Infinity;
+          if (bgRange) {
+            bgHoldEndMs = bgRange[1];
+          } else if (line.bgText && lineEndMs > line.mainEndMs + 50) {
+            bgHoldEndMs = lineEndMs;
+          }
+          effectiveEndMs = Math.max(
+            lineEndMs - LYRIC_MAX_END_TIME_OFFSET_MS,
+            ns,
+            bgHoldEndMs
+          );
+        } else {
+          effectiveEndMs = lineEndMs;
+        }
+      }
+    } else {
+      effectiveEndMs = lineEndMs + LAST_LINE_AFTERGLOW_MS;
+    }
+
+    if (tLineMs < effectiveEndMs) {
+      if (active1 < 0) {
+        active1 = i;
+      } else if (active2 < 0) {
+        active2 = i;
+      } else {
+        active1 = active2;
+        active2 = i;
+      }
+    }
+  }
+
+  if (active1 < 0 && !interludeVis) {
+    if (tLineMs < firstStartMs) {
+      active1 = 0;
+    } else {
+      let maxPrevEndMs = 0;
+      for (let k = 0; k < lines.length - 1; k += 1) {
+        maxPrevEndMs = Math.max(maxPrevEndMs, lines[k].vocalEndMs);
+        const prevEndMs = maxPrevEndMs;
+        const nextStartMs = lines[k + 1].vocalStartMs;
+        if (tLineMs >= prevEndMs && tLineMs < nextStartMs) {
+          const gapMs = nextStartMs - prevEndMs;
+          if (gapMs < LYRIC_INTERLUDE_MIN_MS || linePlayheadMs >= nextStartMs - INTERLUDE_EXIT_LATCHED_MS) {
+            active1 = k + 1;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  let anchorIdx;
+  if (interludeVis) {
+    anchorIdx = interludeAfter < 0 ? 0 : Math.min(interludeAfter + 1, lines.length - 1);
+  } else if (active1 >= 0 && active2 >= 0) {
+    if (tLineMs >= lines[active1].mainEndMs - LYRIC_MAX_END_TIME_OFFSET_MS) {
+      anchorIdx = active2;
+    } else {
+      anchorIdx = active1;
+    }
+  } else if (active1 >= 0) {
+    anchorIdx = active1;
+  } else {
+    let lastPast = -1;
+    for (let i = 0; i < lines.length; i += 1) {
+      if (tLineMs >= lines[i].atMs) {
+        lastPast = i;
+      } else {
+        break;
+      }
+    }
+    anchorIdx = lastPast >= 0 ? lastPast : 0;
+  }
+
+  const rawWordTimeMs = playheadMs + LYRIC_SWEEP_HEADSTART_MS;
+  let anchorWordTimeMs = rawWordTimeMs;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const lineState = state.lineStates[i];
+    const bgActive = !interludeVis && lineIsBgActiveAt(line, tLineMs, line.mainEndMs, line.vocalEndMs);
+    const isSel = !interludeVis && (active1 === i || active2 === i || bgActive);
+    if (isSel) {
+      const clamped = (
+        lineState.maxWordTimeMs >= 0
+        && rawWordTimeMs < lineState.maxWordTimeMs
+        && (lineState.maxWordTimeMs - rawWordTimeMs) < WORD_CLAMP_BACKWARD_MS
+      )
+        ? lineState.maxWordTimeMs
+        : rawWordTimeMs;
+      lineState.maxWordTimeMs = clamped;
+      if (i === anchorIdx) anchorWordTimeMs = clamped;
+    } else {
+      if (playheadMs + WORD_CLAMP_BACKWARD_MS < line.vocalStartMs) {
+        lineState.maxWordTimeMs = -1;
+      }
+    }
+  }
+
+  const lineKey = interludeVis
+    ? (interludeAfter < 0 ? 'interlude:intro' : `interlude:${interludeAfter}`)
+    : `line:${anchorIdx}`;
+  const triggerLineChange = state.initialized && state.lastLineKey !== lineKey;
+
+  state.primaryActiveIdx = active1;
+  state.secondaryActiveIdx = active2;
+  state.lastAnchorIdx = anchorIdx;
+  state.lastLineKey = lineKey;
+  state.initialized = true;
+
+  const activeLines = [active1, active2].filter((idx) => idx >= 0);
+
+  if (interludeVis) {
+    return {
+      mode: 'interlude',
+      lineIndex: interludeAfter,
+      lineKey,
+      line: null,
+      text: LYRIC_INTERLUDE_TEXT,
+      translation: '',
+      wordTimeMs: rawWordTimeMs,
+      lineProgress: interludeProg,
+      hasWordSync: false,
+      interludeProgress: interludeProg,
+      interlude: { ...state.interlude },
+      activeLines,
+      triggerLineChange
+    };
+  }
+
+  const currentLine = lines[anchorIdx];
+  const lineSpanMs = Math.max(250, currentLine.mainEndMs - currentLine.atMs);
+  const lineProgress = anchorWordTimeMs <= currentLine.atMs
+    ? 0
+    : clamp01((anchorWordTimeMs - currentLine.atMs) / lineSpanMs);
+
+  return {
+    mode: 'line',
+    lineIndex: anchorIdx,
+    lineKey,
+    line: currentLine,
+    text: currentLine.text || '',
+    translation: currentLine.translation || '',
+    wordTimeMs: anchorWordTimeMs,
+    lineProgress,
+    hasWordSync: currentLine.hasWordSync,
+    interludeProgress: 0,
+    interlude: { ...state.interlude },
+    activeLines,
+    triggerLineChange
   };
 }
