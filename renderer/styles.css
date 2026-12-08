@@ -2038,6 +2038,26 @@ body[data-mode] #synced-lyrics[data-word-sync="true"].line-change :is(#lyric-cur
   to { opacity: 1; transform: none; }
 }
 
+#synced-lyrics[data-line-only="true"] :is(#lyric-current-base, #lyric-translation-base) {
+  color: color-mix(in srgb, var(--hot) 86%, var(--accent));
+  text-shadow:
+    0 1px 2px rgba(0,0,0,.5),
+    0 0 2px color-mix(in srgb, var(--accent) var(--lyric-glow-near), transparent),
+    0 0 4px color-mix(in srgb, var(--accent-2) var(--lyric-glow-far), transparent);
+  filter: none;
+  opacity: 1;
+}
+
+body[data-layout="poster"]:not([data-easter-egg="genre-police"]) #synced-lyrics[data-line-only="true"] #lyric-current-base,
+body[data-layout="poster"]:not([data-easter-egg="genre-police"]) #synced-lyrics[data-line-only="true"]:not([data-sweep="off"]).sweep-complete #lyric-current-base {
+  opacity: 1;
+}
+
+#synced-lyrics[data-line-only="true"] :is(#lyric-current-fill, #lyric-translation-fill) {
+  opacity: 0;
+  visibility: hidden;
+}
+
 .telemetry {
   display: none !important;
 }

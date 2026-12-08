@@ -2,6 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 
 test('buildLyricSweepTimeline preserves AM-Light metadata fields alongside sweep timings', async () => {
   const { buildLyricSweepTimeline } = await import('../renderer/lyric-motion.mjs');
@@ -520,4 +523,250 @@ test('stepLyricsDisplay sweeps 6.5s line-only LRC across its full sweepDurationM
   const interludeFrame = stepLyricsDisplay(interludeLrcState, 5300);
   assert.equal(interludeFrame.mode, 'interlude');
   assert.equal(interludeFrame.interlude.visible, true);
+});
+
+test('line-only lyrics CSS matches sweep-off highlight, hides fill layers, and guards poster visibility', () => {
+  const css = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'styles.css'), 'utf8');
+
+  const lineOnlyBase = css.match(/#synced-lyrics\[data-line-only="true"\] :is\(#lyric-current-base, #lyric-translation-base\)\s*\{([\s\S]*?)\n\}/)?.[1] || '';
+  assert.match(lineOnlyBase, /color:\s*color-mix\(in srgb, var\(--hot\) 86%, var\(--accent\)\);/);
+  assert.match(lineOnlyBase, /text-shadow:[\s\S]*0 1px 2px rgba\(0,0,0,\.5\),[\s\S]*--lyric-glow-near[\s\S]*--lyric-glow-far/);
+  assert.match(lineOnlyBase, /filter:\s*none;/);
+  assert.match(lineOnlyBase, /opacity:\s*1;/);
+
+  const lineOnlyFill = css.match(/#synced-lyrics\[data-line-only="true"\] :is\(#lyric-current-fill, #lyric-translation-fill\)\s*\{([\s\S]*?)\n\}/)?.[1] || '';
+  assert.match(lineOnlyFill, /opacity:\s*0;/);
+  assert.match(lineOnlyFill, /visibility:\s*hidden;/);
+
+  assert.match(
+    css,
+    /body\[data-layout="poster"\]:not\(\[data-easter-egg="genre-police"\]\) #synced-lyrics\[data-line-only="true"\] #lyric-current-base[\s\S]*?\{[\s\S]*?opacity:\s*1;/
+  );
+  assert.match(
+    css,
+    /body\[data-layout="poster"\]:not\(\[data-easter-egg="genre-police"\]\) #synced-lyrics\[data-line-only="true"\]:not\(\[data-sweep="off"\]\)\.sweep-complete #lyric-current-base\s*\{[\s\S]*?opacity:\s*1;/
+  );
+});
+
+test('line-only lyrics disable word-by-word sweep without mutating sweep preference while preserving word-sync and interludes', async () => {
+  const motion = await import('../renderer/lyric-motion.mjs');
+  const appSource = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
+
+  const extractFunction = (name, nextMarker) => {
+    const start = appSource.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `missing function ${name}`);
+    const end = appSource.indexOf(nextMarker, start);
+    assert.ok(end > start, `unterminated function ${name}`);
+    return appSource.slice(start, end);
+  };
+
+  // Verify empty/hidden reset and sweep toggle guard in app.js
+  const setSyncedLyricsSource = extractFunction('setSyncedLyrics', 'function setLyricsEnabled(');
+  assert.match(setSyncedLyricsSource, /lyricsPanel\.dataset\.wordSync = 'false';/);
+  assert.match(setSyncedLyricsSource, /lyricsPanel\.dataset\.lineOnly = 'false';/);
+
+  const setLyricSweepEnabledSource = extractFunction('setLyricSweepEnabled', 'function formatLyricDelay(');
+  assert.match(setLyricSweepEnabledSource, /lyricsPanel\.dataset\.lineOnly === 'true'/);
+  assert.match(setLyricSweepEnabledSource, /lyricsPanel\.classList\.remove\('sweep-complete'\)/);
+
+  const createClassList = () => {
+    const classes = new Set();
+    return {
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+      toggle: (name, force) => {
+        if (force === undefined) {
+          if (classes.has(name)) classes.delete(name);
+          else classes.add(name);
+        } else if (force) {
+          classes.add(name);
+        } else {
+          classes.delete(name);
+        }
+      },
+      contains: (name) => classes.has(name)
+    };
+  };
+
+  const createElement = () => {
+    const styles = new Map();
+    const el = {
+      children: [],
+      dataset: {},
+      classList: createClassList(),
+      hidden: false,
+      textContent: '',
+      scrollWidth: 160,
+      clientWidth: 320,
+      scrollHeight: 24,
+      offsetLeft: 0,
+      offsetWidth: 24,
+      style: {
+        whiteSpace: '',
+        setProperty: (k, v) => styles.set(k, v),
+        getPropertyValue: (k) => styles.get(k) || '',
+        removeProperty: (k) => {
+          styles.delete(k);
+          if (k === 'white-space') el.style.whiteSpace = '';
+        }
+      },
+      replaceChildren: (...items) => {
+        el.children = [...items];
+      },
+      append: (...items) => {
+        for (const item of items) {
+          if (item?.isFragment) {
+            for (const child of item.children) {
+              child.offsetLeft = el.children.length * 24;
+              el.children.push(child);
+            }
+          } else {
+            el.children.push(item);
+          }
+        }
+      },
+      getBoundingClientRect: () => ({ top: 0 })
+    };
+    return el;
+  };
+
+  const lyricsPanel = createElement();
+  lyricsPanel.dataset.sweep = 'on';
+  const lyricCurrent = createElement();
+  const lyricCurrentBase = createElement();
+  lyricCurrentBase.parentElement = lyricCurrent;
+  const lyricCurrentFillContent = createElement();
+  const lyricTranslation = createElement();
+  const lyricTranslationBase = createElement();
+  const lyricTranslationFillContent = createElement();
+  const hud = createElement();
+
+  const motionCalls = [];
+  let clearPerUnitCalls = 0;
+  let applyPerUnitCalls = 0;
+
+  const context = vm.createContext({
+    document: {
+      body: { dataset: { layout: 'poster' } },
+      createDocumentFragment: () => {
+        const frag = { isFragment: true, children: [], append: (...items) => frag.children.push(...items) };
+        return frag;
+      },
+      createElement: () => createElement()
+    },
+    hud,
+    lyricsPanel,
+    lyricCurrentBase,
+    lyricCurrentFillContent,
+    lyricTranslation,
+    lyricTranslationBase,
+    lyricTranslationFillContent,
+    currentDisplayContent: { title: 'Test', artist: 'Artist' },
+    currentTheme: { mode: 'pop' },
+    currentLyricRenderSpec: null,
+    lyricAnimatedUnits: [],
+    activeLyricMotionUnit: null,
+    lyricTranslationEnabled: true,
+    lyricSweepEnabled: true,
+    lyricTextWidth: 160,
+    lyricFadeWidth: 8,
+    lyricTranslationWidth: 100,
+    lyricTranslationFadeWidth: 7,
+    clamp: (v, min = 0, max = 1) => Math.max(min, Math.min(max, Number(v) || 0)),
+    readingLanguageFor: () => 'en',
+    supportsLyricTranslationForUiLanguage: () => true,
+    animateLyricLayoutChange: () => {},
+    setDynamicStyleProperty: (el, name, value) => el.style.setProperty(name, value),
+    buildInterludeUnits: motion.buildInterludeUnits,
+    buildLyricUnitTimeline: motion.buildLyricUnitTimeline,
+    lyricLineInkWidth: motion.lyricLineInkWidth,
+    computeInterludeReveal: motion.computeInterludeReveal,
+    computeSyllableRevealProgress: motion.computeSyllableRevealProgress,
+    updateLyricUnitMotion: (...args) => motionCalls.push(args),
+    clearPerUnitWordSyncVisuals: () => {
+      clearPerUnitCalls += 1;
+    },
+    applyPerUnitWordSyncVisuals: () => {
+      applyPerUnitCalls += 1;
+    }
+  });
+
+  vm.runInContext(
+    [
+      extractFunction('setLyricText', 'function remeasureCurrentLyricLine('),
+      extractFunction('setLyricSweepProgress', 'function updateTitleOverflow('),
+      extractFunction('applyLyricFrameContent', 'function applyLyricFrameSweep('),
+      extractFunction('applyLyricFrameSweep', 'function renderSyncedLyrics(')
+    ].join('\n'),
+    context
+  );
+
+  // 1) Line-only LRC line: crisp whole-line highlight, no sweep-complete, no unit motion, sweep pref untouched
+  const lineOnlyState = motion.createLyricsDisplayState([
+    { atMs: 1000, endMs: 5000, hasWordSync: false, text: 'Plain line only lyric', translation: '纯逐行歌词' }
+  ], 10000);
+  const lineOnlyFrame = motion.stepLyricsDisplay(lineOnlyState, 2500);
+  assert.equal(lineOnlyFrame.mode, 'line');
+  assert.equal(lineOnlyFrame.hasWordSync, false);
+
+  context.applyLyricFrameContent(lineOnlyFrame, { animateLayout: false });
+  context.applyLyricFrameSweep(lineOnlyFrame);
+
+  assert.equal(lyricsPanel.dataset.wordSync, 'false');
+  assert.equal(lyricsPanel.dataset.lineOnly, 'true');
+  assert.equal(lyricsPanel.dataset.sweep, 'on');
+  assert.equal(context.lyricSweepEnabled, true);
+  assert.equal(lyricsPanel.classList.contains('sweep-complete'), false);
+  assert.equal(lyricsPanel.style.getPropertyValue('--lyric-progress'), '100.00%');
+  assert.deepEqual(motionCalls.at(-1), [-1]);
+  assert.equal(clearPerUnitCalls, 1);
+  assert.equal(applyPerUnitCalls, 0);
+
+  // 2) Switching to a word-synced track automatically resumes per-unit syllable sweep
+  const wordSyncState = motion.createLyricsDisplayState([
+    {
+      atMs: 1000,
+      endMs: 3000,
+      hasWordSync: true,
+      text: 'Hello world',
+      units: [
+        { text: 'Hello', space: false, startMs: 1000, endMs: 2000 },
+        { text: ' ', space: true, startMs: 2000, endMs: 2000 },
+        { text: 'world', space: false, startMs: 2000, endMs: 3000 }
+      ]
+    }
+  ], 10000);
+  const wordSyncFrame = motion.stepLyricsDisplay(wordSyncState, 1400); // wordTimeMs = 1500 (mid "Hello")
+  assert.equal(wordSyncFrame.mode, 'line');
+  assert.equal(wordSyncFrame.hasWordSync, true);
+
+  context.applyLyricFrameContent(wordSyncFrame, { animateLayout: false });
+  context.applyLyricFrameSweep(wordSyncFrame);
+
+  assert.equal(lyricsPanel.dataset.wordSync, 'true');
+  assert.equal(lyricsPanel.dataset.lineOnly, 'false');
+  assert.equal(lyricsPanel.dataset.sweep, 'on');
+  assert.equal(applyPerUnitCalls, 1);
+  assert.notEqual(lyricsPanel.style.getPropertyValue('--lyric-progress'), '100.00%');
+
+  // 3) 3-dot instrumental interlude preserves sequential sweep and dot motion
+  const interludeState = motion.createLyricsDisplayState([
+    { atMs: 10000, endMs: 14000, hasWordSync: false, text: 'After intro' }
+  ], 20000);
+  const interludeFrame = motion.stepLyricsDisplay(interludeState, 4000);
+  assert.equal(interludeFrame.mode, 'interlude');
+
+  motionCalls.length = 0;
+  context.applyLyricFrameContent(interludeFrame, { animateLayout: false });
+  context.applyLyricFrameSweep(interludeFrame);
+
+  assert.equal(lyricsPanel.dataset.wordSync, 'false');
+  assert.equal(lyricsPanel.dataset.lineOnly, 'false');
+  assert.equal(motionCalls.length, 1);
+  assert.ok(motionCalls[0][1] >= 0, 'interlude must animate active dot unit');
+
+  // 4) Empty text resets both flags
+  context.setLyricText('', { translation: '', animateLayout: false });
+  assert.equal(lyricsPanel.dataset.wordSync, 'false');
+  assert.equal(lyricsPanel.dataset.lineOnly, 'false');
 });
