@@ -26,9 +26,9 @@ At startup, the same option permits one short request to Cloudflare's public `/c
 
 同一开关还允许软件在启动时向 Cloudflare 公开的 `/cdn-cgi/trace` 端点发送一次短请求；请求不包含任何曲目信息，软件只读取两位国家代码并缓存在内存中，用于调整目录查询顺序。请求失败时会静默沿用国际策略。
 
-When **Show synced lyrics** is enabled, title, artist, album, and duration are sent to LRCLIB, NetEase Cloud Music, and QQ Music. Audio, player cookies, and account credentials are never sent. Only strictly matched, time-synchronized results are displayed. Turning the switch off hides lyrics and stops new lyrics-provider requests.
+When **Show synced lyrics** is enabled, title, artist, album, and duration are sent to AMLL-TTML-DB (via jsDelivr, paired with anonymous Apple Music public catalog metadata lookup), LRCLIB, NetEase Cloud Music, and QQ Music. Audio, player cookies, and account credentials are never sent. Only strictly matched, time-synchronized results are displayed. Turning the switch off hides lyrics and stops new lyrics-provider requests.
 
-开启**显示同步歌词**时，曲名、艺术家、专辑和时长会发送给 LRCLIB、网易云音乐和 QQ 音乐；不会发送音频、播放器 Cookie 或账户凭据。软件只显示严格匹配且带时间戳的结果；关闭开关会隐藏歌词并停止新的歌词源请求。
+开启**显示同步歌词**时，曲名、艺术家、专辑和时长会发送给 AMLL-TTML-DB（通过 jsDelivr 获取，并配合匿名的 Apple Music 公开目录元数据匹配）、LRCLIB、网易云音乐和 QQ 音乐；不会发送音频、播放器 Cookie 或账户凭据。软件只显示严格匹配且带时间戳的结果；关闭开关会隐藏歌词并停止新的歌词源请求。
 
 The app checks this project's public GitHub Releases list at most once every 24 hours and after a short startup delay. The request contains no track metadata, audio, settings, or account information. Network failures are silent. Manual checks use the same endpoint.
 

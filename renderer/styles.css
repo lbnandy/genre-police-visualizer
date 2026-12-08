@@ -2012,6 +2012,52 @@ body:is([data-mode="hip-hop"], [data-mode="phonk"]) #synced-lyrics.line-change :
   100% { transform: none; }
 }
 
+#synced-lyrics[data-word-sync="true"] #lyric-current-fill {
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+#synced-lyrics[data-word-sync="true"][data-overflowing="true"] #lyric-current-fill {
+  -webkit-mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 24px), transparent calc(100% - 24px));
+  mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 24px), transparent calc(100% - 24px));
+}
+
+#synced-lyrics[data-word-sync="true"] #lyric-current-fill .lyric-unit {
+  opacity: var(--unit-opacity, 0);
+  -webkit-mask-image: var(--unit-mask, none);
+  mask-image: var(--unit-mask, none);
+}
+
+#synced-lyrics[data-word-sync="true"].line-change :is(#lyric-current, #lyric-translation),
+body[data-mode] #synced-lyrics[data-word-sync="true"].line-change :is(#lyric-current, #lyric-translation) {
+  animation: lyric-word-sync-enter 180ms cubic-bezier(.16, 1, .3, 1);
+}
+
+@keyframes lyric-word-sync-enter {
+  from { opacity: .72; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+
+#synced-lyrics[data-line-only="true"] :is(#lyric-current-base, #lyric-translation-base) {
+  color: color-mix(in srgb, var(--hot) 86%, var(--accent));
+  text-shadow:
+    0 1px 2px rgba(0,0,0,.5),
+    0 0 2px color-mix(in srgb, var(--accent) var(--lyric-glow-near), transparent),
+    0 0 4px color-mix(in srgb, var(--accent-2) var(--lyric-glow-far), transparent);
+  filter: none;
+  opacity: 1;
+}
+
+body[data-layout="poster"]:not([data-easter-egg="genre-police"]) #synced-lyrics[data-line-only="true"] #lyric-current-base,
+body[data-layout="poster"]:not([data-easter-egg="genre-police"]) #synced-lyrics[data-line-only="true"]:not([data-sweep="off"]).sweep-complete #lyric-current-base {
+  opacity: 1;
+}
+
+#synced-lyrics[data-line-only="true"] :is(#lyric-current-fill, #lyric-translation-fill) {
+  opacity: 0;
+  visibility: hidden;
+}
+
 .telemetry {
   display: none !important;
 }

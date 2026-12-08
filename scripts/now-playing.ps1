@@ -34,6 +34,7 @@ $script:lastThumbnailKey = ''
 $script:lastThumbnailData = ''
 $script:neteaseRunning = $false
 $script:lastPlayerProbeAt = [DateTimeOffset]::MinValue
+$script:maxTimelineExtrapolationMs = 1800000
 $script:ignoredSources = @{}
 if (-not [string]::IsNullOrWhiteSpace($IgnoredSourcesBase64)) {
     try {
@@ -183,7 +184,7 @@ while ($true) {
 
         if ($null -eq $session) {
             @{ playing = $false; status = 'NoSession'; sources = @($availableSources); neteaseRunning = $neteaseRunning } | ConvertTo-Json -Compress -Depth 4
-            Start-Sleep -Milliseconds 1200
+            Start-Sleep -Milliseconds 1000
             continue
         }
 
@@ -199,21 +200,37 @@ while ($true) {
         }
         $sampledAt = [DateTimeOffset]::UtcNow
         $timelineAgeMs = 0.0
-        $positionMs = [double]$timeline.Position.TotalMilliseconds
+        $rawPosTicks = [int64]($timeline.Position.Ticks - $timeline.StartTime.Ticks)
+        if ($rawPosTicks -lt 0) {
+            $rawPosTicks = [int64]0
+        }
+        $rawPositionMs = [double]$rawPosTicks / 10000.0
+        $rawPositionTicks = $rawPosTicks.ToString()
+        $endTimeMs = [double]($timeline.EndTime.TotalMilliseconds - $timeline.StartTime.TotalMilliseconds)
+        if ($endTimeMs -lt 0) {
+            $endTimeMs = [double]$timeline.EndTime.TotalMilliseconds
+        }
+        $timelineUpdatedAtMs = [int64]0
+        $timelineUpdatedUniv = '0'
+        if ($timeline.LastUpdatedTime.Year -ge 2000) {
+            $timelineUpdatedAtMs = $timeline.LastUpdatedTime.ToUnixTimeMilliseconds()
+            $timelineUpdatedUniv = ([int64]$timeline.LastUpdatedTime.ToFileTime()).ToString()
+        }
+        $positionMs = $rawPositionMs
         if ($isPlaying) {
             $timelineAgeMs = ($sampledAt - $timeline.LastUpdatedTime).TotalMilliseconds
             # SMTC Position is explicitly the position at LastUpdatedTime, not
-            # at the instant GetTimelineProperties() is called. Advance it to
-            # "now" so lyrics do not inherit the player's stale timeline age.
-            # Some players (including Apple Music in some states) leave the
-            # same valid anchor in place for much longer than ten seconds. The
-            # old 10 s cutoff therefore made position jump back to stale SMTC
-            # time. Reject only obviously invalid/default timestamps.
-            if ($timeline.LastUpdatedTime.Year -ge 2000 -and $timelineAgeMs -ge 0 -and $timelineAgeMs -lt 86400000) {
+            # at the instant GetTimelineProperties() is called.
+            if ($timeline.LastUpdatedTime.Year -ge 2000 -and $timelineAgeMs -ge 0 -and $timelineAgeMs -lt $script:maxTimelineExtrapolationMs) {
                 $positionMs += $timelineAgeMs * $playbackRate
             }
         }
-        $positionMs = [Math]::Max(0, [Math]::Min($timeline.EndTime.TotalMilliseconds, $positionMs))
+        if ($endTimeMs -gt 0) {
+            $positionMs = [Math]::Max(0, [Math]::Min($endTimeMs, $positionMs))
+        }
+        else {
+            $positionMs = [Math]::Max(0, $positionMs)
+        }
         $thumbnailKey = "$($properties.Artist)::$($properties.Title)::$($properties.AlbumTitle)"
         $thumbnailForOutput = ''
         if ($thumbnailKey -ne $script:lastThumbnailKey) {
@@ -238,13 +255,24 @@ while ($true) {
             genres = @($properties.Genres)
             trackNumber = $properties.TrackNumber
             positionMs = [Math]::Floor($positionMs)
-            durationMs = [Math]::Floor($timeline.EndTime.TotalMilliseconds)
+            rawPositionMs = $rawPositionMs
+            rawPositionTicks = $rawPositionTicks
+            durationMs = [Math]::Floor($endTimeMs)
             playbackRate = $playbackRate
             timelineAgeMs = [Math]::Floor($timelineAgeMs)
+            timelineUpdatedAtMs = $timelineUpdatedAtMs
+            timelineUpdatedUniv = $timelineUpdatedUniv
             sampledAtMs = $sampledAt.ToUnixTimeMilliseconds()
             sources = @($availableSources)
             neteaseRunning = $neteaseRunning
         } | ConvertTo-Json -Compress -Depth 4
+        if ($isPlaying) {
+            Start-Sleep -Milliseconds 250
+        }
+        else {
+            Start-Sleep -Milliseconds 1000
+        }
+        continue
     }
     catch {
         @{
@@ -259,5 +287,5 @@ while ($true) {
         if ($_.Exception -is [System.TimeoutException]) { exit 2 }
     }
 
-    Start-Sleep -Milliseconds 1200
+    Start-Sleep -Milliseconds 1000
 }

@@ -9,6 +9,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { GenreResolver } = require('./src/genre-resolver');
 const { LyricsResolver } = require('./src/lyrics-resolver');
+const { SmtcTimelineSynchronizer } = require('./src/smtc-sync');
 const { THEMES, DEMO_THEME_IDS, themeFor, themeWithId } = require('./src/themes');
 const { analyzeBackdropBitmap, deriveBackdropProfile, smoothBackdropSample } = require('./src/backdrop-analyzer');
 const { analyzeArtworkBitmap, chooseArtworkFacePalette } = require('./src/artwork-face-palette');
@@ -117,6 +118,10 @@ let temporaryGenreOverride = null;
 let lastTrackKey = '';
 let resolutionSerial = 0;
 let lastLyricsKey = '';
+let lyricsRequestSerial = 0;
+let lastResolvedLyrics = { key: '', lyrics: null, fetchedWithDuration: false };
+let lastLyricsRequestedWithDuration = false;
+let lateDurationRefetchRequestedKey = '';
 let config = {};
 let genreCorrections = createGenreCorrections();
 let audioGenreMemories = createAudioGenreMemories();
@@ -465,6 +470,8 @@ function refreshNetworkCountry() {
     if (lastRawMetadata) {
       lastTrackKey = '';
       lastLyricsKey = '';
+      lateDurationRefetchRequestedKey = '';
+      lastLyricsRequestedWithDuration = false;
       handleMetadata(lastRawMetadata);
     }
   });
@@ -727,6 +734,7 @@ const resolver = new GenreResolver({
   getNetworkCountry: () => networkCountry
 });
 const lyricsResolver = new LyricsResolver();
+const smtcSync = new SmtcTimelineSynchronizer();
 
 function assetPath(name) {
   return app.isPackaged
@@ -1045,17 +1053,35 @@ function fuseAudioGenreDecision(baseMetadata, decision) {
   };
 }
 
+function currentLyricsForTrack(key = lastTrackKey) {
+  if (config.lyricsEnabled === false || !key) return null;
+  return lastResolvedLyrics.key === key ? lastResolvedLyrics.lyrics : null;
+}
+
+function resetLyricsTracking({ clearCache = false } = {}) {
+  if (clearCache) lyricsResolver.clear();
+  lastLyricsKey = '';
+  lyricsRequestSerial += 1;
+  lastResolvedLyrics = { key: '', lyrics: null, fetchedWithDuration: false };
+  lastLyricsRequestedWithDuration = false;
+  lateDurationRefetchRequestedKey = '';
+}
+
 function publishCurrentGenre({ force = false } = {}) {
   if (!mainWindow || mainWindow.isDestroyed() || !lastRawMetadata?.title) return;
-  const base = lastBaseResolvedMetadata || {
-    ...lastRawMetadata,
-    displayArtist: displayArtistName(lastRawMetadata.artist || lastRawMetadata.albumArtist),
-    hardcoreTanoc: isHardcoreTanocArtist(lastRawMetadata.artist || lastRawMetadata.albumArtist),
-    genre: themeWithId('unknown'),
-    genreSource: '',
-    genreSources: [],
-    genreEvidence: { type: 'unknown' }
-  };
+  const activeLyrics = currentLyricsForTrack(lastTrackKey);
+  const base = lastBaseResolvedMetadata
+    ? { ...lastBaseResolvedMetadata, lyrics: activeLyrics }
+    : {
+      ...lastRawMetadata,
+      lyrics: activeLyrics,
+      displayArtist: displayArtistName(lastRawMetadata.artist || lastRawMetadata.albumArtist),
+      hardcoreTanoc: isHardcoreTanocArtist(lastRawMetadata.artist || lastRawMetadata.albumArtist),
+      genre: themeWithId('unknown'),
+      genreSource: '',
+      genreSources: [],
+      genreEvidence: { type: 'unknown' }
+    };
   let next = currentAudioGenreDecision
     ? fuseAudioGenreDecision(base, currentAudioGenreDecision)
     : base;
@@ -2254,6 +2280,7 @@ function publishMediaSources(sources = [], currentSource = lastRawMetadata?.sour
 }
 
 function restartMediaMonitor() {
+  smtcSync.reset();
   if (mediaRestartTimer) clearTimeout(mediaRestartTimer);
   mediaRestartTimer = null;
   if (mediaProcess) {
@@ -2337,13 +2364,73 @@ function mediaControl(action) {
   });
 }
 
-async function resolveLyricsFor(raw, key) {
-  if (config.lyricsEnabled === false || !raw.durationMs || lastLyricsKey === key) return null;
+function triggerLyricsResolution(raw, key, { bypassCache = false, preserveExistingOnMiss = false } = {}) {
+  if (config.lyricsEnabled === false || !raw?.title || !key) return;
+  const requestSerial = ++lyricsRequestSerial;
+  const fetchedWithDuration = (Number(raw.durationMs) || 0) > 5000;
   lastLyricsKey = key;
-  return lyricsResolver.resolve(raw);
+  lastLyricsRequestedWithDuration = fetchedWithDuration;
+  const lookupMeta = networkCountry ? { ...raw, storefront: networkCountry } : raw;
+
+  lyricsResolver.resolve(lookupMeta, { bypassCache })
+    .then((lyrics) => {
+      if (requestSerial !== lyricsRequestSerial || key !== lastTrackKey) return;
+      if (preserveExistingOnMiss && !lyrics && lastResolvedLyrics.key === key && lastResolvedLyrics.lyrics) {
+        lastResolvedLyrics = {
+          ...lastResolvedLyrics,
+          fetchedWithDuration: lastResolvedLyrics.fetchedWithDuration || fetchedWithDuration
+        };
+        return;
+      }
+      lastResolvedLyrics = { key, lyrics, fetchedWithDuration };
+      if (lastBaseResolvedMetadata) {
+        lastBaseResolvedMetadata = { ...lastBaseResolvedMetadata, lyrics };
+      }
+      if (lastResolvedMetadata) {
+        lastResolvedMetadata = { ...lastResolvedMetadata, lyrics };
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('lyrics-update', lyrics);
+      }
+    })
+    .catch(() => {
+    });
+}
+
+function maybeTriggerLateDurationLyricsRefetch(raw, key) {
+  if (config.lyricsEnabled === false || !key || lastLyricsKey !== key) return;
+  if (lateDurationRefetchRequestedKey === key) return;
+  if ((Number(raw?.durationMs) || 0) <= 5000) return;
+
+  const existing = currentLyricsForTrack(key);
+  if (existing?.provider === 'amll') return;
+
+  const shouldRefetch = !lastLyricsRequestedWithDuration
+    || Boolean(existing?.fetchedWithoutDuration)
+    || (lastResolvedLyrics.key === key && (!lastResolvedLyrics.fetchedWithDuration || !existing));
+  if (!shouldRefetch) return;
+
+  lateDurationRefetchRequestedKey = key;
+  triggerLyricsResolution(raw, key, { bypassCache: true, preserveExistingOnMiss: true });
 }
 
 async function handleMetadata(raw) {
+  if (raw && raw !== lastRawMetadata) {
+    const syncedTimeline = smtcSync.processSample(raw);
+    raw = {
+      ...raw,
+      playing: syncedTimeline.playing,
+      status: syncedTimeline.status,
+      positionMs: syncedTimeline.positionMs,
+      durationMs: syncedTimeline.durationMs,
+      playbackRate: syncedTimeline.playbackRate,
+      timelineAgeMs: syncedTimeline.timelineAgeMs,
+      sampledAtMs: syncedTimeline.sampledAtMs,
+      positionCalibrated: syncedTimeline.positionCalibrated,
+      timelineUpdatedUniv: syncedTimeline.timelineUpdatedUniv,
+      seekDetected: syncedTimeline.seekDetected
+    };
+  }
   const previousRawMetadata = lastRawMetadata;
   const rawKey = `${raw.artist || raw.albumArtist || ''}::${raw.title || ''}::${raw.album || ''}`.toLowerCase();
   const previousKey = previousRawMetadata
@@ -2374,6 +2461,7 @@ async function handleMetadata(raw) {
     temporaryGenreOverride = null;
     lastBaseResolvedMetadata = null;
     lastResolvedMetadata = null;
+    resetLyricsTracking();
     resetCurrentAudioGenreEvidence();
     if (audioGenreModel) audioGenreModel.reset(rawKey, audioGenreContext(null));
   } else if (seekedWithinTrack) {
@@ -2395,12 +2483,18 @@ async function handleMetadata(raw) {
         playing: false,
         status: raw.status,
         positionMs: 0,
-        durationMs: 0
+        durationMs: 0,
+        playbackRate: 1,
+        timelineAgeMs: 0,
+        sampledAtMs: raw.sampledAtMs || Date.now(),
+        positionCalibrated: false,
+        timelineUpdatedUniv: '0',
+        seekDetected: false
       });
       return;
     }
     lastTrackKey = '';
-    lastLyricsKey = '';
+    resetLyricsTracking();
     lastResolvedMetadata = null;
     lastBaseResolvedMetadata = null;
     temporaryGenreOverride = null;
@@ -2412,26 +2506,38 @@ async function handleMetadata(raw) {
   }
   const key = rawKey;
   if (key === lastTrackKey && !artworkChanged) {
-      mainWindow.webContents.send('playback-tick', {
-        playing: raw.playing,
-        status: raw.status,
-        positionMs: raw.positionMs,
-        durationMs: raw.durationMs,
-        playbackRate: raw.playbackRate,
-        timelineAgeMs: raw.timelineAgeMs,
-        sampledAtMs: raw.sampledAtMs
-      });
-    if (config.lyricsEnabled !== false && raw.durationMs && lastLyricsKey !== key) {
-      resolveLyricsFor(raw, key).then((lyrics) => {
-        if (key === lastTrackKey && mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('lyrics-update', lyrics);
-        }
-      });
+    mainWindow.webContents.send('playback-tick', {
+      playing: raw.playing,
+      status: raw.status,
+      positionMs: raw.positionMs,
+      durationMs: raw.durationMs,
+      playbackRate: raw.playbackRate,
+      timelineAgeMs: raw.timelineAgeMs,
+      sampledAtMs: raw.sampledAtMs,
+      positionCalibrated: raw.positionCalibrated,
+      timelineUpdatedUniv: raw.timelineUpdatedUniv,
+      seekDetected: raw.seekDetected
+    });
+    if (config.lyricsEnabled !== false) {
+      if (lastLyricsKey !== key) {
+        triggerLyricsResolution(raw, key);
+      } else {
+        maybeTriggerLateDurationLyricsRefetch(raw, key);
+      }
     }
     return;
   }
   lastTrackKey = key;
   const serial = ++resolutionSerial;
+
+  if (config.lyricsEnabled !== false) {
+    if (lastLyricsKey !== key) {
+      triggerLyricsResolution(raw, key);
+    } else {
+      maybeTriggerLateDurationLyricsRefetch(raw, key);
+    }
+  }
+
   // Remembered genres resolve locally and synchronously. Keep the current HUD
   // visible while applying them instead of flashing IDENTIFYING between the
   // detected genre and the user's authoritative correction.
@@ -2443,6 +2549,7 @@ async function handleMetadata(raw) {
     } else {
       mainWindow.webContents.send('now-playing', {
         ...raw,
+        lyrics: currentLyricsForTrack(key),
         displayArtist: displayArtistName(raw.artist || raw.albumArtist),
         hardcoreTanoc: isHardcoreTanocArtist(raw.artist || raw.albumArtist),
         resolving: true,
@@ -2450,12 +2557,9 @@ async function handleMetadata(raw) {
       });
     }
   }
-  const [resolved, lyrics] = await Promise.all([
-    resolver.resolve(raw),
-    resolveLyricsFor(raw, key)
-  ]);
+  const resolved = await resolver.resolve(raw);
   if (serial !== resolutionSerial || !mainWindow || mainWindow.isDestroyed()) return;
-  lastBaseResolvedMetadata = { ...resolved, lyrics };
+  lastBaseResolvedMetadata = { ...resolved, lyrics: currentLyricsForTrack(key) };
   audioGenreModel?.setContext(audioGenreContext(lastBaseResolvedMetadata));
   publishCurrentGenre({ force: true });
 }
@@ -3024,15 +3128,16 @@ ipcMain.handle('config:set', async (_event, patch) => {
     if (lastRawMetadata) handleMetadata(lastRawMetadata);
   }
   if (lyricsSettingChanged) {
-    lyricsResolver.clear();
-    lastLyricsKey = '';
-    if (safe.lyricsEnabled && lastRawMetadata?.title && lastRawMetadata.durationMs) {
+    resetLyricsTracking({ clearCache: true });
+    if (lastBaseResolvedMetadata) {
+      lastBaseResolvedMetadata = { ...lastBaseResolvedMetadata, lyrics: null };
+    }
+    if (lastResolvedMetadata) {
+      lastResolvedMetadata = { ...lastResolvedMetadata, lyrics: null };
+    }
+    if (safe.lyricsEnabled && lastRawMetadata?.title) {
       const key = `${lastRawMetadata.artist || lastRawMetadata.albumArtist || ''}::${lastRawMetadata.title || ''}::${lastRawMetadata.album || ''}`.toLowerCase();
-      resolveLyricsFor(lastRawMetadata, key).then((lyrics) => {
-        if (key === lastTrackKey && mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('lyrics-update', lyrics);
-        }
-      });
+      triggerLyricsResolution(lastRawMetadata, key, { bypassCache: true });
     } else if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('lyrics-update', null);
     }
