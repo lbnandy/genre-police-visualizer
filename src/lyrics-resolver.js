@@ -3,11 +3,13 @@
 const {
   cleanTitle,
   lookupTitle,
-  cleanArtist,
   embeddedCollection
 } = require('./genre-resolver');
 const { canonicalArtist, normalize } = require('./genre-classifier');
 const {
+  TRAD_ONLY_SET,
+  isKanaChar,
+  tradToSimp,
   cleanQueryText,
   sanitizeUnknownArtist,
   sanitizeGenericAlbum,
@@ -63,9 +65,21 @@ const CREDIT_LINE = /^(?:[词詞曲]|词曲|詞曲|填词|填詞|谱曲|譜曲|�
 
 const JWT_RE = /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
 const SCRIPT_SRC_RE = /\/assets\/index[^"'\s<>]+\.js/g;
+const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const LATIN_SCRIPT_RE = /\p{Script=Latin}/u;
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const QQ_TRANSLATION_COPYRIGHT_RE = /QQ音乐享有本翻译作品的著作权|腾讯音乐享有/i;
 
 let cachedAppleDevToken = null;
 let appleDevTokenInflight = null;
+
+function hasKana(text) {
+  return Array.from(String(text || '')).some(isKanaChar);
+}
+
+function hasTraditionalOnlyHanzi(text) {
+  return Array.from(String(text || '')).some((ch) => TRAD_ONLY_SET.has(ch));
+}
 
 function isLikelyChineseText(value) {
   const text = String(value || '').trim();
@@ -149,23 +163,236 @@ function mergeLyricTranslations(lines, translationLines, toleranceMs = 480) {
   return merged;
 }
 
-function lyricLookupContext(rawMetadata = {}) {
-  const displayCleanedTitle = cleanTitle(rawMetadata.title);
-  let title = cleanQueryText(displayCleanedTitle) || displayCleanedTitle;
-  const rawArtist = rawMetadata.artist || rawMetadata.albumArtist;
-  let artist = sanitizeUnknownArtist(cleanArtist(rawArtist, title));
+function stripArtistHeaderContext(value) {
+  const s = String(value || '').normalize('NFC').trim();
+  if (!s) return '';
+  const separators = /\s+[—–]\s+/;
+  const head = separators.test(s) ? s.split(separators)[0].trim() : s;
+  return head
+    .replace(/\s+[—–-]\s+.+?\s+-\s+(single|album|ep)$/i, '')
+    .replace(/^by\s+/i, '')
+    .trim();
+}
 
-  if (!artist && title) {
-    const split = splitArtistTitleFromStem(title);
-    if (split.artist && split.title) {
-      artist = sanitizeUnknownArtist(cleanArtist(split.artist, split.title));
-      title = cleanQueryText(split.title) || split.title;
+function resolveCanonicalNfc(name) {
+  const nfc = String(name || '').normalize('NFC').trim();
+  if (!nfc) return { resolved: false, value: '' };
+  const normNfc = normalize(nfc).normalize('NFC');
+  const canonNfc = canonicalArtist(nfc).normalize('NFC');
+  if (canonNfc && canonNfc !== normNfc) {
+    return { resolved: true, value: canonNfc };
+  }
+  return { resolved: false, value: nfc };
+}
+
+function extractRawArtistTokens(raw) {
+  const s = String(raw || '').normalize('NFC').trim();
+  if (!s) return [];
+  const replaced = s
+    .replace(/\s+(?:feat\.?|ft\.?|with)\s+/gi, ',')
+    .replace(/\s+[×x]\s+/gi, ',');
+  return replaced
+    .split(/[,&/、;|+·]/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function extractLyricArtistInfo(rawArtist, _title = '') {
+  let baseArtist = stripArtistHeaderContext(rawArtist);
+  const bilingualAliases = [];
+  const seenBilingual = new Set();
+
+  for (let pass = 0; pass < 2; pass += 1) {
+    const match = baseArtist.match(/^(.*?)(?:\s*[（(【\[]([^）)】\]]{1,80})[）)】\]])\s*$/u);
+    if (!match) break;
+    const base = match[1].trim();
+    const alias = match[2].trim();
+    if (!base || !alias) break;
+    const baseHasLatin = LATIN_SCRIPT_RE.test(base);
+    const aliasHasLatin = LATIN_SCRIPT_RE.test(alias);
+    const baseHasCjk = CJK_SCRIPT_RE.test(base);
+    const aliasHasCjk = CJK_SCRIPT_RE.test(alias);
+    if ((baseHasCjk && aliasHasLatin) || (baseHasLatin && aliasHasCjk)) {
+      baseArtist = base;
+      const sanitizedAlias = sanitizeUnknownArtist(alias).normalize('NFC');
+      const key = sanitizedAlias.toLowerCase();
+      if (sanitizedAlias && !seenBilingual.has(key)) {
+        seenBilingual.add(key);
+        bilingualAliases.push(sanitizedAlias);
+      }
+    } else {
+      break;
     }
   }
 
-  const catalogTitle = lookupTitle(title) || title;
-  const lookupArtist = canonicalArtist(artist) || artist;
-  const album = sanitizeGenericAlbum(rawMetadata.album || embeddedCollection(rawArtist));
+  const artist = sanitizeUnknownArtist(baseArtist).normalize('NFC');
+  const artistAliases = [];
+  const seenAliases = new Set();
+  const pushAlias = (val) => {
+    const clean = sanitizeUnknownArtist(val).normalize('NFC');
+    if (!clean) return;
+    const key = tradToSimp(clean).toLowerCase();
+    if (!key || seenAliases.has(key)) return;
+    seenAliases.add(key);
+    artistAliases.push(clean);
+  };
+
+  pushAlias(artist);
+
+  let lookupArtist = artist;
+  if (artist) {
+    const wholeCanon = resolveCanonicalNfc(artist);
+    if (wholeCanon.resolved) {
+      lookupArtist = wholeCanon.value;
+      pushAlias(wholeCanon.value);
+    } else {
+      const tokens = splitArtistTokens(artist);
+      if (tokens.length > 0) {
+        let anyTokenResolved = false;
+        const resolvedTokens = tokens.map((tok) => {
+          const res = resolveCanonicalNfc(tok);
+          if (res.resolved) anyTokenResolved = true;
+          return res.value;
+        });
+        if (anyTokenResolved) {
+          const joined = resolvedTokens.join(' & ').normalize('NFC');
+          lookupArtist = joined;
+          pushAlias(joined);
+        }
+      }
+    }
+  }
+
+  for (const alias of bilingualAliases) {
+    pushAlias(alias);
+    const aliasCanon = resolveCanonicalNfc(alias);
+    if (aliasCanon.resolved) {
+      pushAlias(aliasCanon.value);
+    }
+  }
+
+  return {
+    artist,
+    lookupArtist,
+    artistAliases,
+    bilingualAliases
+  };
+}
+
+function extractDistinctArtistFallbackToken(context) {
+  const artist = String(context?.artist || '').normalize('NFC').trim();
+  const lookupArtist = String(context?.lookupArtist ?? artist).normalize('NFC').trim();
+  const bilingualAliases = Array.isArray(context?.bilingualAliases) ? context.bilingualAliases : [];
+
+  const rawTokens = extractRawArtistTokens(lookupArtist || artist);
+  if (rawTokens.length > 1) {
+    const anyKana = rawTokens.some(hasKana);
+    const nonKanaLatin = rawTokens.filter((tok) => !hasKana(tok) && LATIN_SCRIPT_RE.test(tok));
+    if (anyKana && nonKanaLatin.length > 0) {
+      return nonKanaLatin.join(' ');
+    }
+    const nonKana = rawTokens.filter((tok) => !hasKana(tok));
+    if (anyKana && nonKana.length > 0) {
+      return nonKana.join(' ');
+    }
+    return rawTokens[0];
+  }
+
+  const probe = lookupArtist || artist;
+  if ((hasKana(probe) || CJK_SCRIPT_RE.test(probe)) && LATIN_SCRIPT_RE.test(probe)) {
+    const latinWords = probe.match(/[A-Za-z0-9][A-Za-z0-9'.-]*/g) || [];
+    if (latinWords.length > 0) {
+      const latinPart = latinWords.join(' ').trim();
+      if (latinPart && latinPart.toLowerCase() !== probe.toLowerCase()) {
+        return latinPart;
+      }
+    }
+  }
+
+  if (bilingualAliases.length > 0) {
+    const latinAlias = bilingualAliases.find((a) => LATIN_SCRIPT_RE.test(a) && !CJK_SCRIPT_RE.test(a));
+    return latinAlias || bilingualAliases[0];
+  }
+
+  return '';
+}
+
+function buildFallbackSearchTerms(context) {
+  const catalogTitle = String(context?.catalogTitle || '').normalize('NFC').trim();
+  if (!catalogTitle) return [];
+  const artist = String(context?.artist || '').normalize('NFC').trim();
+  const lookupArtist = String(context?.lookupArtist ?? artist).normalize('NFC').trim();
+  const primaryTerm = String(context?.searchTerm || `${catalogTitle} ${lookupArtist}`)
+    .normalize('NFC')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const durationSeconds = Number(context?.durationSeconds) || 0;
+
+  const seen = new Set();
+  if (primaryTerm) seen.add(primaryTerm.toLowerCase());
+  const fallbacks = [];
+  const pushTerm = (raw) => {
+    if (fallbacks.length >= 2) return;
+    const term = String(raw || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+    if (!term) return;
+    const key = term.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    fallbacks.push(term);
+  };
+
+  const simpTitle = tradToSimp(catalogTitle);
+  const simpArtist = tradToSimp(lookupArtist);
+
+  if (simpTitle !== catalogTitle || simpArtist !== lookupArtist) {
+    pushTerm(`${simpTitle} ${simpArtist}`.trim());
+  }
+
+  const distinctArtistTok = extractDistinctArtistFallbackToken(context);
+  if (distinctArtistTok) {
+    pushTerm(`${simpTitle} ${tradToSimp(distinctArtistTok)}`.trim());
+  }
+
+  const rawTokens = extractRawArtistTokens(lookupArtist || artist);
+  const isNonAsciiOrMulti = NON_ASCII_RE.test(catalogTitle)
+    || NON_ASCII_RE.test(artist)
+    || rawTokens.length > 1;
+  if (artist && (durationSeconds > 5.0 || isNonAsciiOrMulti)) {
+    pushTerm(simpTitle);
+  }
+
+  return fallbacks;
+}
+
+function buildLrclibFallbackQuery(context) {
+  const catalogTitle = String(context?.catalogTitle || '').normalize('NFC').trim();
+  if (!catalogTitle) return '';
+  const distinctArtistTok = extractDistinctArtistFallbackToken(context);
+  if (!distinctArtistTok) return '';
+  const simpTitle = tradToSimp(catalogTitle);
+  const q = `${simpTitle} ${tradToSimp(distinctArtistTok)}`.normalize('NFC').replace(/\s+/g, ' ').trim();
+  const primaryArtist = String(context?.lookupArtist ?? context?.artist ?? '').normalize('NFC').trim();
+  const primaryTerm = `${catalogTitle} ${primaryArtist}`.replace(/\s+/g, ' ').trim().toLowerCase();
+  return q && q.toLowerCase() !== primaryTerm ? q : '';
+}
+
+function lyricLookupContext(rawMetadata = {}) {
+  const displayCleanedTitle = cleanTitle(rawMetadata.title);
+  let title = (cleanQueryText(displayCleanedTitle) || displayCleanedTitle).normalize('NFC');
+  const rawArtist = rawMetadata.artist || rawMetadata.albumArtist;
+  let artistInfo = extractLyricArtistInfo(rawArtist, title);
+
+  if (!artistInfo.artist && title) {
+    const split = splitArtistTitleFromStem(title);
+    if (split.artist && split.title) {
+      artistInfo = extractLyricArtistInfo(split.artist, split.title);
+      title = (cleanQueryText(split.title) || split.title).normalize('NFC');
+    }
+  }
+
+  const catalogTitle = (lookupTitle(title) || title).normalize('NFC');
+  const { artist, lookupArtist, artistAliases, bilingualAliases } = artistInfo;
+  const album = sanitizeGenericAlbum(rawMetadata.album || embeddedCollection(rawArtist)).normalize('NFC');
   const durationMs = Math.max(0, Number(rawMetadata.durationMs) || 0);
   const durationSeconds = durationMs / 1000;
   const storefront = String(rawMetadata.storefront || rawMetadata.networkCountry || 'cn')
@@ -178,6 +405,10 @@ function lyricLookupContext(rawMetadata = {}) {
     catalogTitle,
     artist,
     lookupArtist,
+    artistAliases,
+    bilingualAliases,
+    rawTitle: String(rawMetadata.title || '').normalize('NFC').trim(),
+    rawArtist: String(rawArtist || '').normalize('NFC').trim(),
     album,
     durationMs,
     durationSeconds,
@@ -524,14 +755,58 @@ async function getAppleMusicDevToken(storefrontHint = 'cn') {
   return appleDevTokenInflight;
 }
 
-async function fetchAmllCandidate(context) {
-  if (!context?.catalogTitle) return [];
-  const sf = context.storefront || 'cn';
-  const devToken = await getAppleMusicDevToken(sf);
-  if (!devToken) return [];
+function selectAmllStorefronts(context) {
+  const primarySf = String(context?.storefront || 'cn')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '') || 'cn';
+  const scriptProbe = `${context?.rawTitle || context?.title || context?.catalogTitle || ''} ${context?.rawArtist || context?.artist || ''}`.normalize('NFC');
+  const fallbackOrder = hasKana(scriptProbe)
+    ? ['jp', 'us']
+    : hasTraditionalOnlyHanzi(scriptProbe)
+      ? ['tw', 'us']
+      : (primarySf !== 'cn' ? ['us', 'cn'] : ['us']);
+  const storefronts = [primarySf];
+  for (const sf of fallbackOrder) {
+    if (!storefronts.includes(sf) && storefronts.length < 3) {
+      storefronts.push(sf);
+    }
+  }
+  return storefronts;
+}
 
+function selectAmllFallbackTerm(context, sf, primaryTerm) {
+  const primaryLow = String(primaryTerm || '').normalize('NFC').trim().toLowerCase();
+  const candidates = [];
+  const catalogTitle = String(context?.catalogTitle || '').normalize('NFC').trim();
+  const artist = String(context?.artist || '').normalize('NFC').trim();
+  const lookupArtist = String(context?.lookupArtist ?? artist).normalize('NFC').trim();
+  const bilingualAliases = Array.isArray(context?.bilingualAliases) ? context.bilingualAliases : [];
+
+  if (sf === 'jp' && artist && artist.toLowerCase() !== lookupArtist.toLowerCase()) {
+    candidates.push(`${catalogTitle} ${artist}`.trim());
+  }
+  if (sf === 'us' && bilingualAliases.length > 0) {
+    const latinAlias = bilingualAliases.find((a) => LATIN_SCRIPT_RE.test(a) && !CJK_SCRIPT_RE.test(a));
+    if (latinAlias) candidates.push(`${catalogTitle} ${latinAlias}`.trim());
+  }
+  candidates.push(...buildFallbackSearchTerms(context));
+  if (sf !== 'jp' && artist && artist.toLowerCase() !== lookupArtist.toLowerCase()) {
+    candidates.push(`${catalogTitle} ${artist}`.trim());
+  }
+
+  for (const raw of candidates) {
+    const term = String(raw || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+    if (term && term.toLowerCase() !== primaryLow) {
+      return term;
+    }
+  }
+  return '';
+}
+
+async function searchAppleStorefrontRanked(sf, term, devToken, query) {
   const searchUrl = new URL(`https://amp-api.music.apple.com/v1/catalog/${sf}/search`);
-  searchUrl.searchParams.set('term', context.searchTerm || context.catalogTitle);
+  searchUrl.searchParams.set('term', term);
   searchUrl.searchParams.set('types', 'songs');
   searchUrl.searchParams.set('limit', '8');
 
@@ -545,19 +820,15 @@ async function fetchAmllCandidate(context) {
   } catch (error) {
     if (error?.status === 401 || error?.status === 403) {
       cachedAppleDevToken = null;
+      return { authFailed: true, ranked: [] };
     }
-    return [];
+    return { authFailed: false, ranked: [] };
   }
 
   const items = payload?.results?.songs?.data;
-  if (!Array.isArray(items) || !items.length) return [];
-
-  const query = {
-    title: context.catalogTitle,
-    artist: context.artist,
-    album: context.album,
-    durationSec: context.durationSeconds
-  };
+  if (!Array.isArray(items) || !items.length) {
+    return { authFailed: false, ranked: [] };
+  }
 
   const normalized = items
     .map((item) => {
@@ -574,22 +845,77 @@ async function fetchAmllCandidate(context) {
     })
     .filter(Boolean);
 
-  const ranked = rankCatalogCandidatesTwoPass(query, normalized, { albumBonus: 12 }).slice(0, 2);
-  const results = [];
+  return {
+    authFailed: false,
+    ranked: rankCatalogCandidatesTwoPass(query, normalized, { albumBonus: 12 })
+  };
+}
 
-  for (const entry of ranked) {
-    const aid = entry.candidate.id;
-    const candidate = await fetchAmllTtmlByUrl(
-      `${AMLL_TTML_DB_BASE}/am-lyrics/${aid}.ttml`,
-      entry.score,
-      aid
+async function fetchAmllCandidate(context) {
+  if (!context?.catalogTitle) return [];
+  const storefronts = selectAmllStorefronts(context);
+  const devToken = await getAppleMusicDevToken(storefronts[0]);
+  if (!devToken) return [];
+
+  const primaryTerm = String(context.searchTerm || context.catalogTitle)
+    .normalize('NFC')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const query = {
+    title: context.catalogTitle,
+    artist: context.artist,
+    artistAliases: context.artistAliases,
+    album: context.album,
+    durationSec: context.durationSeconds
+  };
+
+  const triedAdamIds = new Set();
+  let bestSyncedFallback = null;
+
+  for (const sf of storefronts) {
+    let searchRes = await searchAppleStorefrontRanked(sf, primaryTerm, devToken, query);
+    if (searchRes.authFailed) break;
+
+    if (searchRes.ranked.length === 0) {
+      const fallbackTerm = selectAmllFallbackTerm(context, sf, primaryTerm);
+      if (fallbackTerm) {
+        searchRes = await searchAppleStorefrontRanked(sf, fallbackTerm, devToken, query);
+        if (searchRes.authFailed) break;
+      }
+    }
+
+    if (searchRes.ranked.length === 0) continue;
+
+    const toCheck = [];
+    for (const entry of searchRes.ranked) {
+      const aid = entry.candidate.id;
+      if (triedAdamIds.has(aid)) continue;
+      triedAdamIds.add(aid);
+      toCheck.push(entry);
+      if (toCheck.length >= 4) break;
+    }
+    if (!toCheck.length) continue;
+
+    const fetched = await Promise.all(
+      toCheck.map((entry) => fetchAmllTtmlByUrl(
+        `${AMLL_TTML_DB_BASE}/am-lyrics/${entry.candidate.id}.ttml`,
+        entry.score,
+        entry.candidate.id
+      ))
     );
-    if (!candidate) continue;
-    results.push(candidate);
-    if (candidate.isSyllableSynced) break;
+
+    const syllableHit = fetched.find((cand) => cand?.isSyllableSynced);
+    if (syllableHit) {
+      return [syllableHit];
+    }
+
+    const syncedHit = fetched.find(Boolean);
+    if (syncedHit && (!bestSyncedFallback || (syncedHit.matchScore || 0) > (bestSyncedFallback.matchScore || 0))) {
+      bestSyncedFallback = syncedHit;
+    }
   }
 
-  return results;
+  return bestSyncedFallback ? [bestSyncedFallback] : [];
 }
 
 async function fetchNeteaseSearchSongs(searchTerm) {
@@ -622,29 +948,45 @@ async function fetchNeteaseSearchSongs(searchTerm) {
 
 async function fetchNeteaseCandidate(context) {
   if (!context?.catalogTitle) return [];
-  const searchTerm = context.searchTerm || context.catalogTitle;
-  const rows = await fetchNeteaseSearchSongs(searchTerm);
-  if (!rows.length) return [];
+  const primaryTerm = String(context.searchTerm || context.catalogTitle)
+    .normalize('NFC')
+    .replace(/\s+/g, ' ')
+    .trim();
 
   const query = {
     title: context.catalogTitle,
     artist: context.artist,
+    artistAliases: context.artistAliases,
     album: context.album,
     durationSec: context.durationSeconds
   };
 
-  const candidates = rows
-    .filter((row) => row?.id != null)
-    .map((row) => ({
-      id: row.id,
-      title: String(row.name || ''),
-      artist: (row.ar || row.artists || []).map((entry) => entry?.name || '').filter(Boolean).join(', '),
-      album: String(row.al?.name || row.album?.name || ''),
-      alias: Array.isArray(row.alias) ? String(row.alias[0] || '') : '',
-      durationSec: Number(row.dt || row.duration || 0) / 1000
-    }));
+  const searchTerms = [primaryTerm, ...buildFallbackSearchTerms(context)];
+  let ranked = [];
+  for (const term of searchTerms) {
+    let rows;
+    try {
+      rows = await fetchNeteaseSearchSongs(term);
+    } catch {
+      continue;
+    }
+    if (!rows.length) continue;
 
-  const ranked = rankCatalogCandidatesTwoPass(query, candidates, { albumBonus: 15 });
+    const candidates = rows
+      .filter((row) => row?.id != null)
+      .map((row) => ({
+        id: row.id,
+        title: String(row.name || ''),
+        artist: (row.ar || row.artists || []).map((entry) => entry?.name || '').filter(Boolean).join(', '),
+        album: String(row.al?.name || row.album?.name || ''),
+        alias: Array.isArray(row.alias) ? String(row.alias[0] || '') : '',
+        durationSec: Number(row.dt || row.duration || 0) / 1000
+      }));
+
+    ranked = rankCatalogCandidatesTwoPass(query, candidates, { albumBonus: 15 });
+    if (ranked.length > 0) break;
+  }
+  if (!ranked.length) return [];
   const topEntries = [];
   const seenIds = new Set();
   for (const item of ranked) {
@@ -790,7 +1132,10 @@ function cleanQqSecondaryLrc(raw) {
     if (closeIdx >= 0) {
       const body = trimmed.slice(closeIdx + 1).trim();
       if (body === '//' || body === '/') continue;
+      if (QQ_TRANSLATION_COPYRIGHT_RE.test(tradToSimp(body))) continue;
       if (body && !isCreditOrMetaLine(body)) hasRealText = true;
+    } else if (QQ_TRANSLATION_COPYRIGHT_RE.test(tradToSimp(trimmed))) {
+      continue;
     }
     kept.push(trimmed);
   }
@@ -818,7 +1163,8 @@ async function fetchTencentSearchSongs(searchTerm) {
       'Content-Type': 'application/json'
     }, {
       method: 'POST',
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      timeoutMs: 1800
     });
     const list = json?.search?.data?.body?.song?.list;
     if (Array.isArray(list) && list.length > 0) return list;
@@ -887,31 +1233,47 @@ async function fetchTencentLyricPayload(songmid) {
 
 async function fetchTencentCandidate(context) {
   if (!context?.catalogTitle) return [];
-  const searchTerm = context.searchTerm || context.catalogTitle;
-  const rows = await fetchTencentSearchSongs(searchTerm);
-  if (!rows.length) return [];
+  const primaryTerm = String(context.searchTerm || context.catalogTitle)
+    .normalize('NFC')
+    .replace(/\s+/g, ' ')
+    .trim();
 
   const query = {
     title: context.catalogTitle,
     artist: context.artist,
+    artistAliases: context.artistAliases,
     album: context.album,
     durationSec: context.durationSeconds
   };
 
-  const candidates = rows
-    .map((row) => {
-      const songId = String(row?.id || row?.songid || '').trim();
-      const songmid = String(row?.mid || row?.songmid || songId || '').trim();
-      if (!songmid) return null;
-      const title = stripSearchMarkup(row.name || row.title || row.songname || row.songorig || '');
-      const artist = (row.singer || []).map((entry) => stripSearchMarkup(entry?.name || '')).filter(Boolean).join(', ');
-      const album = stripSearchMarkup(row.album?.name || row.albumname || '');
-      const durationSec = Number(row.interval || 0);
-      return { songmid, songId, title, artist, album, durationSec };
-    })
-    .filter(Boolean);
+  const searchTerms = [primaryTerm, ...buildFallbackSearchTerms(context)];
+  let ranked = [];
+  for (const term of searchTerms) {
+    let rows;
+    try {
+      rows = await fetchTencentSearchSongs(term);
+    } catch {
+      continue;
+    }
+    if (!rows.length) continue;
 
-  const ranked = rankCatalogCandidatesTwoPass(query, candidates, { albumBonus: 15 });
+    const candidates = rows
+      .map((row) => {
+        const songId = String(row?.id || row?.songid || '').trim();
+        const songmid = String(row?.mid || row?.songmid || songId || '').trim();
+        if (!songmid) return null;
+        const title = stripSearchMarkup(row.name || row.title || row.songname || row.songorig || '');
+        const artist = (row.singer || []).map((entry) => stripSearchMarkup(entry?.name || '')).filter(Boolean).join(', ');
+        const album = stripSearchMarkup(row.album?.name || row.albumname || '');
+        const durationSec = Number(row.interval || 0);
+        return { songmid, songId, title, artist, album, durationSec };
+      })
+      .filter(Boolean);
+
+    ranked = rankCatalogCandidatesTwoPass(query, candidates, { albumBonus: 15 });
+    if (ranked.length > 0) break;
+  }
+  if (!ranked.length) return [];
   const topEntries = [];
   const seenMids = new Set();
   for (const item of ranked) {
@@ -979,19 +1341,7 @@ async function fetchTencentCandidate(context) {
   return results;
 }
 
-async function fetchLrclibPass(context, includeAlbum) {
-  const url = new URL('https://lrclib.net/api/search');
-  url.searchParams.set('track_name', context.catalogTitle);
-  if (context.lookupArtist) {
-    url.searchParams.set('artist_name', context.lookupArtist);
-  }
-  if (includeAlbum && context.album) {
-    url.searchParams.set('album_name', context.album);
-  }
-
-  const payload = await fetchJson(url, {
-    'Lrclib-Client': 'GenrePoliceVisualization v0.1 (transparent desktop visualizer)'
-  });
+function rankAndParseLrclibRows(payload, context) {
   const rows = (Array.isArray(payload) ? payload : [payload])
     .filter((row) => row?.syncedLyrics && !row.instrumental);
   if (!rows.length) return [];
@@ -999,6 +1349,7 @@ async function fetchLrclibPass(context, includeAlbum) {
   const query = {
     title: context.catalogTitle,
     artist: context.artist,
+    artistAliases: context.artistAliases,
     album: context.album,
     durationSec: context.durationSeconds
   };
@@ -1032,16 +1383,63 @@ async function fetchLrclibPass(context, includeAlbum) {
   return results;
 }
 
+async function fetchLrclibStructured(trackName, artistName, albumName, context) {
+  const url = new URL('https://lrclib.net/api/search');
+  url.searchParams.set('track_name', trackName);
+  if (artistName) {
+    url.searchParams.set('artist_name', artistName);
+  }
+  if (albumName) {
+    url.searchParams.set('album_name', albumName);
+  }
+
+  const payload = await fetchJson(url, {
+    'Lrclib-Client': 'GenrePoliceVisualization v0.1 (transparent desktop visualizer)'
+  });
+  return rankAndParseLrclibRows(payload, context);
+}
+
+async function fetchLrclibQuery(queryText, context) {
+  const url = new URL('https://lrclib.net/api/search');
+  url.searchParams.set('q', queryText);
+  const payload = await fetchJson(url, {
+    'Lrclib-Client': 'GenrePoliceVisualization v0.1 (transparent desktop visualizer)'
+  });
+  return rankAndParseLrclibRows(payload, context);
+}
+
 async function fetchLrclibCandidate(context) {
   if (!context?.catalogTitle) return [];
+  const primaryTitle = String(context.catalogTitle).normalize('NFC').trim();
+  const primaryArtist = String(context.lookupArtist ?? context.artist ?? '').normalize('NFC').trim();
+
+  // Pass 1: structured search (with album, then without album)
   if (context.album) {
     try {
-      const withAlbum = await fetchLrclibPass(context, true);
+      const withAlbum = await fetchLrclibStructured(primaryTitle, primaryArtist, context.album, context);
       if (withAlbum.length > 0) return withAlbum;
     } catch {
     }
   }
-  return fetchLrclibPass(context, false);
+  const pass1 = await fetchLrclibStructured(primaryTitle, primaryArtist, '', context);
+  if (pass1.length > 0) return pass1;
+
+  // Pass 2: Simplified Chinese structured search when tradToSimp changes title or artist
+  const simpTitle = tradToSimp(primaryTitle);
+  const simpArtist = tradToSimp(primaryArtist);
+  if (simpTitle !== primaryTitle || simpArtist !== primaryArtist) {
+    const pass2 = await fetchLrclibStructured(simpTitle, simpArtist, '', context).catch(() => []);
+    if (pass2.length > 0) return pass2;
+  }
+
+  // Pass 3: /api/search?q=<fallback> only for genuinely distinct fallback queries
+  const fallbackQ = buildLrclibFallbackQuery(context);
+  if (fallbackQ) {
+    const pass3 = await fetchLrclibQuery(fallbackQ, context).catch(() => []);
+    if (pass3.length > 0) return pass3;
+  }
+
+  return [];
 }
 
 function collectProviderResults(tasks, timeoutMs = AGGREGATION_WINDOW_MS) {
@@ -1097,21 +1495,72 @@ function extractBackfillTranslationPairs(candidates) {
 }
 
 function isLeadingTrackHeaderLine(text, context) {
-  const lineKey = compactTitleKey(stripNonEditionBrackets(text));
+  const rawText = String(text || '').normalize('NFC').trim();
+  const lineKey = compactTitleKey(stripNonEditionBrackets(rawText));
   const titleKey = compactTitleKey(stripNonEditionBrackets(context?.catalogTitle || context?.title || ''));
   if (!lineKey || !titleKey) return false;
   if (lineKey === titleKey) return true;
-  const artistKeys = [
-    compactTitleKey(stripNonEditionBrackets(context?.artist || '')),
-    compactTitleKey(stripNonEditionBrackets(context?.lookupArtist || '')),
-    ...splitArtistTokens(context?.artist || '').map((token) => compactTitleKey(token))
-  ].filter(Boolean);
-  for (const artistKey of new Set(artistKeys)) {
+
+  const artistCandidates = [
+    context?.artist || '',
+    context?.lookupArtist || '',
+    ...(Array.isArray(context?.artistAliases) ? context.artistAliases : [])
+  ];
+  const artistKeySet = new Set();
+  for (const name of artistCandidates) {
+    if (!name) continue;
+    const fullKey = compactTitleKey(stripNonEditionBrackets(name));
+    if (fullKey) artistKeySet.add(fullKey);
+    for (const token of splitArtistTokens(name)) {
+      const tokKey = compactTitleKey(token);
+      if (tokKey) artistKeySet.add(tokKey);
+    }
+  }
+
+  for (const artistKey of artistKeySet) {
     if (lineKey === `${titleKey}${artistKey}` || lineKey === `${artistKey}${titleKey}`) {
       return true;
     }
   }
+
+  for (const sep of [' - ', ' — ', ' – ']) {
+    const idx = rawText.indexOf(sep);
+    if (idx <= 0 || idx + sep.length >= rawText.length) continue;
+    const left = rawText.slice(0, idx).trim();
+    const right = rawText.slice(idx + sep.length).trim();
+    const leftKey = compactTitleKey(stripNonEditionBrackets(left));
+    const rightKey = compactTitleKey(stripNonEditionBrackets(right));
+    let otherSide = '';
+    if (leftKey === titleKey) otherSide = right;
+    else if (rightKey === titleKey) otherSide = left;
+    if (!otherSide) continue;
+    const otherKey = compactTitleKey(stripNonEditionBrackets(otherSide));
+    if (otherKey && artistKeySet.has(otherKey)) return true;
+    const otherTokens = splitArtistTokens(otherSide).map((t) => compactTitleKey(t)).filter(Boolean);
+    if (otherTokens.some((tok) => artistKeySet.has(tok))) return true;
+  }
+
   return false;
+}
+
+function isPureLatinLineTrack(context, candidates) {
+  const titleText = String(context?.catalogTitle || context?.title || '');
+  if (CJK_SCRIPT_RE.test(titleText)) return false;
+  let hasLatin = LATIN_SCRIPT_RE.test(titleText);
+  for (const cand of candidates) {
+    const lines = Array.isArray(cand?.lines) ? cand.lines : [];
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const text = String(line?.text || '').trim();
+      if (!text || isCreditOrMetaLine(text)) continue;
+      if (i <= 2 && (Number(line?.atMs) || 0) <= 2500 && isLeadingTrackHeaderLine(text, context)) {
+        continue;
+      }
+      if (CJK_SCRIPT_RE.test(text)) return false;
+      if (LATIN_SCRIPT_RE.test(text)) hasLatin = true;
+    }
+  }
+  return hasLatin;
 }
 
 function stripLeadingTrackHeaderLines(lyrics, context) {
@@ -1147,24 +1596,32 @@ async function fetchLyrics(rawMetadata) {
     .sort((a, b) => (PROVIDER_TIER_PRIORITY[b.provider] || 0) - (PROVIDER_TIER_PRIORITY[a.provider] || 0)
       || (b.matchScore || 0) - (a.matchScore || 0));
 
+  const backfillPairs = extractBackfillTranslationPairs(allCandidates);
+
   let winner = null;
   if (syllableCandidates.length > 0) {
     winner = { ...syllableCandidates[0] };
-    if (!hasAnyTranslation(winner)) {
-      const backfillPairs = extractBackfillTranslationPairs(allCandidates);
-      if (backfillPairs.length > 0) {
-        winner.lines = alignTranslationsMonotonic(winner.lines, backfillPairs, 1350);
-      }
-    }
   } else {
+    const hasBackfill = backfillPairs.length > 0;
+    const pureLatin = isPureLatinLineTrack(context, allCandidates);
+    const lineTierPriority = (provider) => {
+      if (pureLatin && provider === 'lrclib') return 5;
+      return PROVIDER_TIER_PRIORITY[provider] || 0;
+    };
     const lineCandidates = allCandidates
       .map((cand) => ({
         cand,
-        effectiveScore: (cand.matchScore || 0) + (hasAnyTranslation(cand) ? 8 : 0)
+        effectiveScore: (cand.matchScore || 0)
+          + (!hasBackfill && hasAnyTranslation(cand) ? 8 : 0)
+          + (pureLatin && cand.provider === 'lrclib' ? 6 : 0)
       }))
       .sort((a, b) => b.effectiveScore - a.effectiveScore
-        || (PROVIDER_TIER_PRIORITY[b.cand.provider] || 0) - (PROVIDER_TIER_PRIORITY[a.cand.provider] || 0));
+        || lineTierPriority(b.cand.provider) - lineTierPriority(a.cand.provider));
     winner = { ...lineCandidates[0].cand };
+  }
+
+  if (!hasAnyTranslation(winner) && backfillPairs.length > 0) {
+    winner.lines = alignTranslationsMonotonic(winner.lines, backfillPairs, 1350);
   }
 
   const sanitized = stripLeadingTrackHeaderLines(winner, context);
@@ -1192,7 +1649,7 @@ class LyricsResolver {
       ? 'nodur'
       : String(Math.round(context.durationSeconds / 2));
     return [
-      normalize(context.artist),
+      normalize(context.lookupArtist || context.artist),
       normalize(context.catalogTitle),
       durBucket
     ].join('::');
@@ -1257,6 +1714,9 @@ module.exports = {
   LyricsResolver,
   parseSyncedLyrics,
   mergeLyricTranslations,
+  extractLyricArtistInfo,
+  lyricLookupContext,
+  buildFallbackSearchTerms,
   fetchLyrics,
   fetchAmllCandidate,
   fetchLrclibCandidate,

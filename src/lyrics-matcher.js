@@ -95,6 +95,9 @@ const CREDIT_PREFIXES = Object.freeze([
   '统筹', '企划', '演唱', '原唱', '和声', '和聲', '合声', '合聲', '和音',
   '人声', '人聲', '吉他', '贝斯', '貝斯', '键盘', '鍵盤', '弦乐', '弦樂',
   '鼓', '词', '詞', '曲', '编', '編',
+  '音乐制作助理', '制作助理', '出品人', '总监制', '配唱制作人', '配唱',
+  '声乐指导', '和音编写', '录音室', '混音室', '母带室', '母带后期',
+  '录音棚', '企划宣传', '版权声明', '鸣谢',
   'lyricist', 'lyrics by', 'lyric by', 'composer', 'composed by', 'compose by',
   'arranged by', 'arrange by', 'arranger', 'produced by', 'produce by',
   'producer', 'written by', 'write by', 'music by', 'mixed by', 'mastered by'
@@ -179,7 +182,7 @@ function tradToSimp(text) {
 }
 
 function toSimpLower(value) {
-  const s = String(value ?? '').trim();
+  const s = String(value ?? '').normalize('NFC').trim();
   if (!s) return '';
   return (NON_ASCII_RE.test(s) ? tradToSimp(s) : s).toLowerCase();
 }
@@ -397,6 +400,28 @@ function resolveDurationSec(obj) {
   return 0;
 }
 
+function extractCompactResidual(longerNorm, shorterComp) {
+  const normChars = Array.from(longerNorm);
+  const compChars = [];
+  const compToNormIdx = [];
+  for (let i = 0; i < normChars.length; i += 1) {
+    const ch = normChars[i];
+    if (isAlphanumericChar(ch) || isCjkChar(ch)) {
+      compChars.push(ch);
+      compToNormIdx.push(i);
+    }
+  }
+  const longerComp = compChars.join('');
+  const matchPos = longerComp.indexOf(shorterComp);
+  if (matchPos < 0) return longerNorm;
+  const prefixCpLen = Array.from(longerComp.slice(0, matchPos)).length;
+  const shorterCpLen = Array.from(shorterComp).length;
+  const startNormIdx = compToNormIdx[prefixCpLen];
+  const endNormIdx = compToNormIdx[prefixCpLen + shorterCpLen - 1];
+  if (startNormIdx === undefined || endNormIdx === undefined) return longerNorm;
+  return `${normChars.slice(0, startNormIdx).join('')} ${normChars.slice(endNormIdx + 1).join('')}`;
+}
+
 function strictCatalogMatchScoreWithTol(query, candidate, maxDurDiffSec = 2.2, albumBonus = 0) {
   const queryTitle = String(query?.title ?? '');
   const queryArtist = String(query?.artist ?? '');
@@ -437,10 +462,18 @@ function strictCatalogMatchScoreWithTol(query, candidate, maxDurDiffSec = 2.2, a
   let score = 0;
   if (titleExact) {
     score = 60.0;
-  } else if (cNorm.includes(qNorm) || qNorm.includes(cNorm)) {
-    const residual = cNorm.length >= qNorm.length
-      ? cNorm.split(qNorm).join(' ')
-      : qNorm.split(cNorm).join(' ');
+  } else {
+    const normSub = cNorm.includes(qNorm) || qNorm.includes(cNorm);
+    const compSub = !normSub && (cComp.includes(qComp) || qComp.includes(cComp));
+    if (!normSub && !compSub) return null;
+
+    const residual = normSub
+      ? (cNorm.length >= qNorm.length
+        ? cNorm.split(qNorm).join(' ')
+        : qNorm.split(cNorm).join(' '))
+      : (cComp.length >= qComp.length
+        ? extractCompactResidual(cNorm, qComp)
+        : extractCompactResidual(qNorm, cComp));
     const residualHasEdition = BRACKET_EDITION_KEYWORDS.some(
       (kw) => kw !== 'remaster' && kw !== 'original' && containsEditionKeyword(residual, kw)
     );
@@ -452,28 +485,40 @@ function strictCatalogMatchScoreWithTol(query, candidate, maxDurDiffSec = 2.2, a
     const maxChars = Math.max(qLen, cLen, 1);
     if (minChars < 2 && maxChars > 2) return null;
     score = 32.0;
-  } else {
-    return null;
   }
 
   const effArtist = sanitizeUnknownArtist(queryArtist);
-  if (durDiff !== null && durDiff > 2.5 && !effArtist && !titleExact) {
+  const rawAliases = Array.isArray(query?.artistAliases) ? query.artistAliases : [];
+  const queryArtists = [];
+  const seenArtistKeys = new Set();
+  for (const candidateName of [effArtist, ...rawAliases]) {
+    const sanitized = sanitizeUnknownArtist(candidateName);
+    if (!sanitized) continue;
+    const full = toSimpLower(sanitized);
+    if (!full || seenArtistKeys.has(full)) continue;
+    seenArtistKeys.add(full);
+    queryArtists.push({ raw: sanitized, full });
+  }
+
+  if (durDiff !== null && durDiff > 2.5 && queryArtists.length === 0 && !titleExact) {
     return null;
   }
 
-  if (effArtist) {
+  if (queryArtists.length > 0) {
     if (!candArtist.trim()) return null;
-    const qaFull = toSimpLower(effArtist);
     const caFull = toSimpLower(candArtist);
-    if (qaFull === caFull) {
+    if (queryArtists.some(({ full }) => full === caFull)) {
       score += 45.0;
     } else {
-      const qToks = splitArtistTokens(effArtist);
       const cToks = splitArtistTokens(candArtist);
-      const qaLen = Array.from(qaFull).length;
       const caLen = Array.from(caFull).length;
-      const matched = (qaLen >= 2 && caLen >= 2 && (qaFull.includes(caFull) || caFull.includes(qaFull)))
-        || qToks.some((qt) => {
+      const matched = queryArtists.some(({ raw, full: qaFull }) => {
+        const qaLen = Array.from(qaFull).length;
+        if (qaLen >= 2 && caLen >= 2 && (qaFull.includes(caFull) || caFull.includes(qaFull))) {
+          return true;
+        }
+        const qToks = splitArtistTokens(raw);
+        return qToks.some((qt) => {
           const qtLen = Array.from(qt).length;
           return cToks.some((ct) => {
             if (qt === ct) return true;
@@ -481,6 +526,7 @@ function strictCatalogMatchScoreWithTol(query, candidate, maxDurDiffSec = 2.2, a
             return qtLen >= 2 && ctLen >= 2 && (qt.includes(ct) || ct.includes(qt));
           });
         });
+      });
       if (!matched) return null;
       score += 30.0;
     }
@@ -578,7 +624,7 @@ function isCreditOrMetaLine(raw) {
   else colonPos = Math.max(asciiColon, fullColon);
 
   if (colonPos > 0) {
-    const head = low.slice(0, colonPos).trim();
+    const head = toSimpLower(low.slice(0, colonPos));
     if (Array.from(head).length <= 14) {
       const matched = CREDIT_PREFIXES.some((kw) => {
         if (head === kw) return true;

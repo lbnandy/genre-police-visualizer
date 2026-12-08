@@ -220,3 +220,91 @@ test('Trad->Simp redundant translation filter strips redundant mirrors while kee
   assert.equal(cleanedJp.lines[0].translation, '以无敌的笑容席卷媒体');
   assert.equal(cleanedJp.lines[1].translation, '越过黑夜');
 });
+
+test('strictCatalogMatchScore handles NFC normalization, artistAliases, and compact title substring matching', () => {
+  // NFD Katakana (ス + U+3099) matches NFC Katakana (ズ)
+  const nfdScore = strictCatalogMatchScore(
+    { title: 'Track', artist: 'サーフェシス\u3099', durationSec: 189 },
+    { title: 'Track', artist: 'サーフェシズ', durationSec: 189 },
+    2.5
+  );
+  assert.ok(nfdScore !== null && nfdScore >= 105);
+
+  // artistAliases enables localized Katakana and bilingual CJK/Latin artist matching
+  const katakanaExact = strictCatalogMatchScore(
+    { title: 'Anti-Hero', artist: 'テイラー・スウィフト', artistAliases: ['taylor swift'], durationSec: 200 },
+    { title: 'Anti-Hero', artist: 'Taylor Swift', durationSec: 200 },
+    2.5
+  );
+  const bilingualExact = strictCatalogMatchScore(
+    { title: '晴天', artist: '周杰伦', artistAliases: ['Jay Chou'], durationSec: 269 },
+    { title: '晴天', artist: 'Jay Chou', durationSec: 269 },
+    2.5
+  );
+  const aliasMismatch = strictCatalogMatchScore(
+    { title: 'Anti-Hero', artist: 'テイラー・スウィフト', artistAliases: ['taylor swift'], durationSec: 200 },
+    { title: 'Anti-Hero', artist: 'Someone Else', durationSec: 200 },
+    2.5
+  );
+  const emptyCandArtist = strictCatalogMatchScore(
+    { title: 'Anti-Hero', artist: 'テイラー・スウィフト', artistAliases: ['taylor swift'], durationSec: 200 },
+    { title: 'Anti-Hero', artist: '', durationSec: 200 },
+    2.5
+  );
+  assert.ok(katakanaExact !== null && katakanaExact >= 105);
+  assert.ok(bilingualExact !== null && bilingualExact >= 105);
+  assert.equal(aliasMismatch, null);
+  assert.equal(emptyCandArtist, null);
+
+  // Compact title substring match handles quote and curly-apostrophe variants with residual guards
+  const quoteVariant = strictCatalogMatchScore(
+    { title: '「好き」だ', artist: 'Singer', durationSec: 200 },
+    { title: '好きだよ', artist: 'Singer', durationSec: 200 },
+    2.5
+  );
+  const apostropheVariant = strictCatalogMatchScore(
+    { title: "Don't Let Me Down", artist: 'JVKE', durationSec: 189 },
+    { title: 'Don’t Let Me Down - Single', artist: 'Surfaces, JVKE', durationSec: 189 },
+    2.5
+  );
+  const editionResidualRejected = strictCatalogMatchScore(
+    { title: "Don't Stop", artist: 'Singer', durationSec: 200 },
+    { title: 'Don’t Stop (Album Version)', artist: 'Singer', durationSec: 200 },
+    2.5
+  );
+  const shortCompactRejected = strictCatalogMatchScore(
+    { title: 'A', artist: 'Singer', durationSec: 200 },
+    { title: 'A’BC', artist: 'Singer', durationSec: 200 },
+    2.5
+  );
+  assert.ok(quoteVariant !== null);
+  assert.ok(apostropheVariant !== null);
+  assert.equal(editionResidualRejected, null);
+  assert.equal(shortCompactRejected, null);
+});
+
+test('isCreditOrMetaLine detects expanded Chinese studio, assistant, vocal, and copyright credit prefixes', () => {
+  const creditSamples = [
+    '音乐制作助理：张三',
+    '音樂製作助理：張三',
+    '制作助理：李四',
+    '出品人：某公司',
+    '总监制：王五',
+    '配唱制作人: 赵六',
+    '配唱：孙七',
+    '声乐指导：周八',
+    '和音编写：吴九',
+    '录音室：Studio A',
+    '混音室：Mix Room',
+    '母带室：Master Room',
+    '母带后期：Sterling Sound',
+    '录音棚：55TEC',
+    '企划宣传：某团队',
+    '版权声明：未经许可不得翻唱',
+    '鸣谢：全体工作人员'
+  ];
+  for (const sample of creditSamples) {
+    assert.equal(isCreditOrMetaLine(sample), true, `Expected credit line: ${sample}`);
+  }
+  assert.equal(isCreditOrMetaLine('我说过：别再回头'), false);
+});
