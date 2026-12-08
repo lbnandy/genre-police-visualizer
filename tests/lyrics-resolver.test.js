@@ -2,7 +2,13 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parseSyncedLyrics, mergeLyricTranslations, fetchLyrics } = require('../src/lyrics-resolver');
+const {
+  LyricsResolver,
+  parseSyncedLyrics,
+  mergeLyricTranslations,
+  fetchLyrics,
+  resetAmllDevTokenCache
+} = require('../src/lyrics-resolver');
 
 test('parses timestamped LRC and ignores metadata or untimed text', () => {
   const lines = parseSyncedLyrics([
@@ -311,3 +317,345 @@ function jsonResponse(payload, status = 200) {
     }
   };
 }
+
+function textResponse(body, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    async text() {
+      return body;
+    }
+  };
+}
+
+function makeFakeAppleJwt(expSecs) {
+  const b64u = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+  const h = b64u({ alg: 'ES256', kid: 'WebPlayKid', typ: 'JWT' });
+  const p = b64u({ iss: 'AMPWebPlay', exp: expSecs });
+  return `${h}.${p}.signature_placeholder_123456`;
+}
+
+test('format-tier-first prefers AMLL syllable TTML over LRCLIB/NetEase LRC and backfills translations from NetEase', async () => {
+  const previousFetch = global.fetch;
+  resetAmllDevTokenCache();
+  const fakeJwt = makeFakeAppleJwt(Math.floor(Date.now() / 1000) + 3600);
+  let browseCalls = 0;
+
+  global.fetch = async (url, options = {}) => {
+    const address = String(url);
+    assert.equal(options.headers?.Cookie, undefined);
+    if (address.includes('music.apple.com/cn/browse')) {
+      browseCalls += 1;
+      return textResponse('<html><script src="/assets/index-abc123.js"></script></html>');
+    }
+    if (address.includes('music.apple.com/assets/index-abc123.js')) {
+      return textResponse(`window.devToken="${fakeJwt}";`);
+    }
+    if (address.includes('amp-api.music.apple.com/v1/catalog/cn/search')) {
+      assert.equal(options.headers?.Authorization, `Bearer ${fakeJwt}`);
+      return jsonResponse({
+        results: {
+          songs: {
+            data: [{
+              id: '1440935467',
+              attributes: {
+                name: 'Idol',
+                artistName: 'YOASOBI',
+                albumName: 'THE BOOK 3',
+                durationInMillis: 213000
+              }
+            }]
+          }
+        }
+      });
+    }
+    if (address.includes('amll-ttml-db@main/am-lyrics/1440935467.ttml')) {
+      return textResponse(`
+        <tt xmlns="http://www.w3.org/ns/ttml" xml:lang="ja">
+          <body><div>
+            <p begin="00:01.000" end="00:04.000">
+              <span begin="00:01.000" end="00:02.500">無敵の</span><span begin="00:02.500" end="00:04.000">笑顔</span>
+            </p>
+            <p begin="00:05.000" end="00:08.000">
+              <span begin="00:05.000" end="00:08.000">荒らすメディア</span>
+            </p>
+          </div></body>
+        </tt>
+      `);
+    }
+    if (address.includes('music.163.com/api/search/get')) {
+      return jsonResponse({
+        result: {
+          songs: [{
+            id: 555,
+            name: 'Idol',
+            artists: [{ name: 'YOASOBI' }],
+            album: { name: 'THE BOOK 3' },
+            duration: 213000
+          }]
+        }
+      });
+    }
+    if (address.includes('music.163.com/api/song/lyric')) {
+      return jsonResponse({
+        lrc: { lyric: '[00:01.00]無敵の笑顔\n[00:05.00]荒らすメディア' },
+        tlyric: { lyric: '[00:01.10]无敌的笑容\n[00:05.20]席卷媒体' }
+      });
+    }
+    if (address.includes('u.y.qq.com') || address.includes('search_for_qq_cp')) {
+      return jsonResponse({});
+    }
+    if (address.includes('lrclib.net')) {
+      return jsonResponse([{
+        id: 77,
+        trackName: 'Idol',
+        artistName: 'YOASOBI',
+        albumName: 'THE BOOK 3',
+        duration: 213,
+        syncedLyrics: '[00:01.00]無敵の笑顔\n[00:05.00]荒らすメディア'
+      }]);
+    }
+    throw new Error(`Unexpected URL: ${address}`);
+  };
+
+  try {
+    const first = await fetchLyrics({
+      title: 'Idol',
+      artist: 'YOASOBI',
+      album: 'THE BOOK 3',
+      durationMs: 213000
+    });
+    assert.equal(first.provider, 'amll');
+    assert.equal(first.isSyllableSynced, true);
+    assert.equal(first.trackId, '1440935467');
+    assert.equal(first.sourceLang, 'ja');
+    assert.equal(first.lines[0].translation, '无敌的笑容');
+    assert.equal(first.lines[1].translation, '席卷媒体');
+    assert.match(first.contentHash, /^[0-9a-f]{16}$/);
+
+    // Second lookup reuses cached Apple dev JWT without refetching browse HTML
+    await fetchLyrics({
+      title: 'Idol',
+      artist: 'YOASOBI',
+      album: 'THE BOOK 3',
+      durationMs: 213000
+    });
+    assert.equal(browseCalls, 1);
+  } finally {
+    resetAmllDevTokenCache();
+    global.fetch = previousFetch;
+  }
+});
+
+test('NetEase rolls over Top-3 matched songs past instrumental #1 to pick YRC syllable lyrics with ytlrc', async () => {
+  const previousFetch = global.fetch;
+  global.fetch = async (url, options = {}) => {
+    const address = String(url);
+    assert.equal(options.headers?.Cookie, undefined);
+    if (address.includes('music.163.com/api/search/get')) {
+      return jsonResponse({
+        result: {
+          songs: [
+            { id: 10, name: 'Night', artists: [{ name: 'Singer' }], album: { name: 'Album' }, duration: 200000 },
+            { id: 20, name: 'Night', artists: [{ name: 'Singer' }], album: { name: 'Other' }, duration: 200500 }
+          ]
+        }
+      });
+    }
+    if (address.includes('music.163.com/api/song/lyric') && address.includes('id=10')) {
+      return jsonResponse({
+        lrc: { lyric: '[00:00.00]纯音乐，请欣赏' }
+      });
+    }
+    if (address.includes('music.163.com/api/song/lyric') && address.includes('id=20')) {
+      return jsonResponse({
+        yrc: {
+          lyric: [
+            '{"t":0,"c":[{"tx":"作词: "},{"tx":"Author"}]}',
+            '[1000,1500](1000,700,0)Hold (1700,800,0)on',
+            '[4000,1800](4000,900,0)Stay (4900,900,0)near'
+          ].join('\n')
+        },
+        ytlrc: {
+          lyric: '[1000,1500](1000,700,0)坚持(1700,800,0)住\n[4000,1800](4000,900,0)留在我身边'
+        }
+      });
+    }
+    return jsonResponse({});
+  };
+
+  try {
+    const lyrics = await fetchLyrics({
+      title: 'Night',
+      artist: 'Singer',
+      album: 'Album',
+      durationMs: 200000
+    });
+    assert.equal(lyrics.provider, 'netease');
+    assert.equal(lyrics.trackId, 20);
+    assert.equal(lyrics.isSyllableSynced, true);
+    assert.equal(lyrics.lines[0].text, 'Hold on');
+    assert.equal(lyrics.lines[0].translation, '坚持住');
+    assert.equal(lyrics.lines[1].translation, '留在我身边');
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
+
+test('QQ Music uses musicu primary endpoints, strips // placeholders, and supports missing artist/duration', async () => {
+  const previousFetch = global.fetch;
+  global.fetch = async (url, options = {}) => {
+    const address = String(url);
+    assert.equal(options.headers?.Cookie, undefined);
+    if (address.includes('u.y.qq.com/cgi-bin/musicu.fcg')) {
+      const body = JSON.parse(options.body || '{}');
+      if (body.search) {
+        return jsonResponse({
+          search: {
+            data: {
+              body: {
+                song: {
+                  list: [{
+                    mid: 'qq-mid-1',
+                    name: 'Starlight',
+                    singer: [{ name: 'Nova' }],
+                    album: { name: 'Sky' },
+                    interval: 195
+                  }]
+                }
+              }
+            }
+          }
+        });
+      }
+      if (body.lyr) {
+        return jsonResponse({
+          lyr: {
+            data: {
+              lyric: Buffer.from('[00:01.00]Starlight shining\n[00:05.00]Through the dark').toString('base64'),
+              trans: Buffer.from('[00:01.00]//\n[00:05.00]穿越黑暗').toString('base64')
+            }
+          }
+        });
+      }
+    }
+    return jsonResponse({});
+  };
+
+  try {
+    // Missing artist ("Artist - Title" stem split) and durationMs=0
+    const lyrics = await fetchLyrics({
+      title: 'Nova - Starlight [FLAC]',
+      artist: '',
+      durationMs: 0
+    });
+    assert.equal(lyrics.provider, 'tencent');
+    assert.equal(lyrics.trackId, 'qq-mid-1');
+    assert.equal(lyrics.fetchedWithoutDuration, true);
+    assert.equal(lyrics.lines[0].text, 'Starlight shining');
+    assert.equal(lyrics.lines[0].translation, undefined);
+    assert.equal(lyrics.lines[1].translation, '穿越黑暗');
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
+
+test('LyricsResolver enforces bounded LRU cache and never permanently caches null misses', async () => {
+  const previousFetch = global.fetch;
+  let attempts = 0;
+
+  global.fetch = async (url) => {
+    const address = String(url);
+    if (!address.includes('lrclib.net')) return jsonResponse({});
+    attempts += 1;
+    if (attempts === 1) return jsonResponse([]);
+    const u = new URL(address);
+    const title = u.searchParams.get('track_name') || 'Track';
+    return jsonResponse([{
+      id: attempts,
+      trackName: title,
+      artistName: 'Artist',
+      albumName: 'Album',
+      duration: 200,
+      syncedLyrics: `[00:01.00]${title} line 1\n[00:04.00]${title} line 2`
+    }]);
+  };
+
+  try {
+    const resolver = new LyricsResolver({ capacity: 2, negativeCooldownMs: 5000 });
+    const miss = await resolver.resolve({ title: 'TrackA', artist: 'Artist', durationMs: 200000 });
+    assert.equal(miss, null);
+
+    // bypassCache recovers immediately from transient null without waiting for cooldown
+    const hitA = await resolver.resolve(
+      { title: 'TrackA', artist: 'Artist', durationMs: 200000 },
+      { bypassCache: true }
+    );
+    assert.ok(hitA);
+    assert.equal(hitA.lines[0].text, 'TrackA line 1');
+
+    // Fill LRU beyond capacity=2 -> TrackA should be evicted after TrackB and TrackC
+    await resolver.resolve({ title: 'TrackB', artist: 'Artist', durationMs: 200000 });
+    await resolver.resolve({ title: 'TrackC', artist: 'Artist', durationMs: 200000 });
+    assert.equal(resolver.cache.size, 2);
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
+
+test('strips leading Title - Artist (Alias) header lines from QQ Music LRC results', async () => {
+  const previousFetch = global.fetch;
+  global.fetch = async (url, options = {}) => {
+    const address = String(url);
+    if (address.includes('u.y.qq.com/cgi-bin/musicu.fcg')) {
+      const body = JSON.parse(options.body || '{}');
+      if (body.search) {
+        return jsonResponse({
+          search: {
+            data: {
+              body: {
+                song: {
+                  list: [{
+                    mid: 'qq-qingtian',
+                    name: '晴天',
+                    singer: [{ name: '周杰伦' }],
+                    album: { name: '叶惠美' },
+                    interval: 269
+                  }]
+                }
+              }
+            }
+          }
+        });
+      }
+      if (body.lyr) {
+        return jsonResponse({
+          lyr: {
+            data: {
+              lyric: Buffer.from([
+                '[00:00.00]晴天 - 周杰伦 (Jay Chou)',
+                '[00:29.26]故事的小黄花',
+                '[00:32.71]从出生那年就飘着'
+              ].join('\n')).toString('base64')
+            }
+          }
+        });
+      }
+    }
+    return jsonResponse({});
+  };
+
+  try {
+    const lyrics = await fetchLyrics({
+      title: '晴天',
+      artist: '周杰伦',
+      album: '叶惠美',
+      durationMs: 269000
+    });
+    assert.equal(lyrics.provider, 'tencent');
+    assert.equal(lyrics.lines[0].text, '故事的小黄花');
+    assert.equal(lyrics.lines[0].atMs, 29260);
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
